@@ -119,6 +119,7 @@ class TestDeskRun:
         desk = TradingDesk(FakeClient(answers()), budget=DeskBudget(min_seconds_between_runs=0))
         result = desk.run({"symbols": {"BTC/USD": {}}})
         assert [d.symbol for d in result.decisions] == ["BTC/USD"]
+        assert result.summary == "risk_approved"
         assert result.vetoed == {}
 
     def test_a_veto_removes_the_trade(self):
@@ -129,6 +130,7 @@ class TestDeskRun:
         result = desk.run({"symbols": {"BTC/USD": {}}})
         assert result.decisions == []
         assert "BTC/USD" in result.vetoed
+        assert result.summary == "risk_veto"
 
     def test_silence_from_the_risk_seat_is_not_approval(self):
         # A symbol the risk seat never mentions must not slip through.
@@ -171,6 +173,83 @@ class TestDeskRun:
         desk = TradingDesk(Refusing(), budget=DeskBudget(min_seconds_between_runs=0))
         with pytest.raises(DeskError, match="every analyst seat failed"):
             desk.run({"symbols": {"BTC/USD": {}}})
+
+
+class TestAnalystDiagnostics:
+    marker = "synthetic-private-prompt-key-request-id"
+
+    def run_pair(self, first, second, *, with_view=False):
+        from trader.desk import roles
+
+        class Synthetic(FakeClient):
+            def parse(client, **kwargs):
+                client.calls.append(kwargs["output_format"])
+                if kwargs["output_format"] is ChairDecision:
+                    return SimpleNamespace(parsed_output=ChairDecision(decisions=[], summary=self.marker))
+                assert kwargs["output_format"] is AnalystReport
+                answer = first if kwargs["system"][0]["text"] == roles.TECHNICAL_ANALYST else second
+                if isinstance(answer, Exception):
+                    raise answer
+                if answer == "valid":
+                    return SimpleNamespace(parsed_output=AnalystReport(views=[view()] if with_view else []))
+                return answer
+
+        self.client = Synthetic()
+        desk = TradingDesk(self.client, use_research=False)
+        return desk.run({"note": self.marker}, memory=self.marker)
+
+    @pytest.mark.parametrize("status,code", [
+        (401, "denied"), (403, "denied"), (408, "timeout"), (429, "rate_limited"),
+        (400, "request_rejected"), (503, "provider_error"), ("secret-status", "unknown"),
+    ])
+    def test_same_category_failure(self, status, code, capsys):
+        def error():
+            exc = RuntimeError(self.marker)
+            exc.status_code = status
+            return exc
+
+        with pytest.raises(DeskError) as caught:
+            self.run_pair(error(), error())
+        assert str(caught.value) == f"every analyst seat failed [same_category: {code},{code}]"
+        assert self.client.calls == [AnalystReport, AnalystReport]
+        assert capsys.readouterr() == ("", "")
+
+    def test_mixed_failure_does_not_log_provider_details(self, capsys):
+        refusal = SimpleNamespace(stop_reason="refusal", stop_details=self.marker)
+        with pytest.raises(DeskError) as caught:
+            self.run_pair(TimeoutError(self.marker), refusal)
+        assert str(caught.value) == "every analyst seat failed [mixed_categories: refusal,timeout]"
+        assert capsys.readouterr() == ("", "")
+
+    @pytest.mark.parametrize("bad", [
+        SimpleNamespace(parsed_output=None), SimpleNamespace(parsed_output={"views": []}),
+        SimpleNamespace(), SimpleNamespace(parsed_output="synthetic-private-prompt-key-request-id"),
+    ])
+    def test_malformed_is_not_a_valid_empty_report(self, bad):
+        result = self.run_pair(bad, "valid")
+        assert result.summary == "analysts_partial [malformed] no_views"
+        assert result.decisions == []
+        assert self.client.calls == [AnalystReport, AnalystReport]
+
+    @pytest.mark.parametrize("first_fails", [True, False])
+    def test_partial_with_view_is_bounded(self, first_fails, capsys):
+        pair = (PermissionError(self.marker), "valid")
+        result = self.run_pair(*(pair if first_fails else pair[::-1]), with_view=True)
+        assert result.summary == "analysts_partial [denied] chair_no_trade"
+        assert result.decisions == []
+        assert self.client.calls == [AnalystReport, AnalystReport, ChairDecision]
+        assert capsys.readouterr() == ("", "")
+
+    def test_valid_no_views_is_not_a_failure(self):
+        result = self.run_pair("valid", "valid")
+        assert result.summary == "no_views"
+        assert result.decisions == []
+        assert self.client.calls == [AnalystReport, AnalystReport]
+
+    def test_valid_chair_no_trade_does_not_echo_free_text(self):
+        result = self.run_pair("valid", "valid", with_view=True)
+        assert result.summary == "chair_no_trade"
+        assert result.decisions == []
 
 
 class TestDeskStrategy:

@@ -26,6 +26,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 
+from pydantic import ValidationError
+
 from . import research, roles
 from .schema import AnalystReport, ChairDecision, RiskRuling
 
@@ -50,6 +52,46 @@ def supports_adaptive_thinking(model: str) -> bool:
 
 class DeskError(Exception):
     """Raised when the desk cannot produce a usable answer."""
+
+
+class _Refusal(DeskError):
+    pass
+
+
+class _Malformed(DeskError):
+    pass
+
+
+def _failure_code(error: Exception) -> str:
+    """Only fixed labels may leave the desk, never provider messages or IDs."""
+    if isinstance(error, _Refusal):
+        return "refusal"
+    if isinstance(error, (_Malformed, json.JSONDecodeError, ValidationError)):
+        return "malformed"
+    if isinstance(error, PermissionError):
+        return "denied"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, ConnectionError):
+        return "connection"
+    status = getattr(error, "status_code", None)
+    if type(status) is int:
+        if status in (401, 403):
+            return "denied"
+        if status in (408, 504):
+            return "timeout"
+        if status == 429:
+            return "rate_limited"
+        if 400 <= status < 500:
+            return "request_rejected"
+        if 500 <= status < 600:
+            return "provider_error"
+    # SDK is optional in offline tests. Never return the class name itself.
+    return {
+        "APITimeoutError": "timeout",
+        "APIConnectionError": "connection",
+        "APIResponseValidationError": "malformed",
+    }.get(type(error).__name__, "unknown")
 
 
 @dataclass
@@ -170,14 +212,13 @@ class TradingDesk:
             self._usage[key] = self._usage.get(key, 0) + value
             self.lifetime[key] = self.lifetime.get(key, 0) + value
 
-        # A refusal is a 200 with no usable content. Treat it as "no opinion"
-        # rather than letting a None reach the caller as a decision.
+        # A refusal is distinct from a valid report with no views.
         if getattr(response, "stop_reason", None) == "refusal":
-            raise DeskError(f"model declined: {getattr(response, 'stop_details', None)}")
+            raise _Refusal("refusal")
 
         parsed = getattr(response, "parsed_output", None)
-        if parsed is None:
-            raise DeskError("model returned no parseable output")
+        if not isinstance(parsed, schema):
+            raise _Malformed("malformed")
         return parsed
 
     def run(self, snapshot: dict, memory: str = "") -> DeskResult | None:
@@ -228,15 +269,24 @@ class TradingDesk:
                 ),
             }
             reports = {}
+            failures = []
             for seat, future in futures.items():
                 try:
                     reports[seat] = future.result()
                 except Exception as error:
-                    # One seat failing is a quieter desk, not a broken one.
-                    print(f"desk: {seat} seat failed: {error}")
+                    failures.append(_failure_code(error))
 
         if not reports:
-            raise DeskError("every analyst seat failed")
+            # Matching categories do not prove a shared underlying cause.
+            kind = "same_category" if len(set(failures)) == 1 else "mixed_categories"
+            reasons = ",".join(sorted(failures))
+            raise DeskError(f"every analyst seat failed [{kind}: {reasons}]")
+
+        def summary(outcome: str) -> str:
+            # Preserve the surviving seat's decision path without copying free text.
+            if failures:
+                return f"analysts_partial [{failures[0]}] {outcome}"
+            return outcome
 
         views = {
             seat: [view.model_dump() for view in report.views]
@@ -244,7 +294,7 @@ class TradingDesk:
         }
         if not any(views.values()):
             # Nobody had anything. Do not spend two more calls confirming it.
-            return DeskResult([], "No analyst had a view this run.", {}, views, dict(self._usage))
+            return DeskResult([], summary("no_views"), {}, views, dict(self._usage))
 
         chair_prompt = (
             f"{prompt}\n\n"
@@ -257,7 +307,7 @@ class TradingDesk:
         )
 
         if not chair.decisions:
-            return DeskResult([], chair.summary, {}, views, dict(self._usage))
+            return DeskResult([], summary("chair_no_trade"), {}, views, dict(self._usage))
 
         risk_prompt = (
             f"{prompt}\n\n"
@@ -281,7 +331,8 @@ class TradingDesk:
             if d.symbol.upper() not in approved
         }
 
-        return DeskResult(survived, chair.summary, vetoed, views, dict(self._usage))
+        outcome = "risk_approved" if survived else "risk_veto"
+        return DeskResult(survived, summary(outcome), vetoed, views, dict(self._usage))
 
     @property
     def usage(self) -> dict:

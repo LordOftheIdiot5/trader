@@ -22,6 +22,7 @@ the plumbing works, not as evidence the strategy does.
 from __future__ import annotations
 
 import itertools
+import math
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -39,10 +40,10 @@ class PaperVenue:
         fee_bps: float = 10.0,
         quote_currency: str = "USD",
     ) -> None:
-        if starting_cash <= 0:
+        if not math.isfinite(starting_cash) or starting_cash <= 0:
             raise ValueError("starting_cash must be positive")
         self._price_source = price_source
-        self._cash = float(starting_cash)
+        self.starting_cash = self._cash = float(starting_cash)
         self.slippage_bps = slippage_bps
         self.fee_bps = fee_bps
         self.quote_currency = quote_currency
@@ -54,7 +55,7 @@ class PaperVenue:
 
     def last_price(self, symbol: str) -> float:
         price = float(self._price_source(symbol))
-        if price <= 0:
+        if not math.isfinite(price) or price <= 0:
             raise ValueError(f"price source returned {price} for {symbol}")
         return price
 
@@ -67,7 +68,7 @@ class PaperVenue:
     def market_order(self, symbol: str, side: str, quantity: float) -> Fill:
         if side not in ("buy", "sell"):
             raise ValueError(f"unknown side {side!r}")
-        if quantity <= 0:
+        if not math.isfinite(quantity) or quantity <= 0:
             raise ValueError(f"quantity must be positive, got {quantity}")
 
         reference = self.last_price(symbol)
@@ -83,6 +84,28 @@ class PaperVenue:
         gross = price * quantity
         fee = gross * self.fee_bps / 10_000
 
+        self.apply_execution(symbol, side, quantity, price, fee)
+
+        return Fill(
+            order_id=f"paper-{next(self._ids)}",
+            symbol=symbol,
+            side=side,
+            quantity=quantity,
+            price=price,
+            fee=fee,
+            filled_at=datetime.now(timezone.utc),
+            venue=self.name,
+        )
+
+    def apply_execution(self, symbol, side, quantity, price, fee) -> None:
+        """Share exact execution accounting between simulation and offline replay."""
+        if not isinstance(symbol, str) or not symbol.strip() or side not in ("buy", "sell"):
+            raise ValueError("invalid paper execution")
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in (quantity, price, fee)):
+            raise ValueError("invalid paper amounts")
+        gross = quantity * price
+        if min(quantity, price, gross) <= 0 or not math.isfinite(gross + fee) or not 0 <= fee <= gross:
+            raise ValueError("invalid paper amounts")
         if side == "buy":
             cost = gross + fee
             if cost > self._cash:
@@ -95,7 +118,7 @@ class PaperVenue:
         else:
             held = self._positions.get(symbol)
             held_qty = held.quantity if held else 0.0
-            if quantity > held_qty + 1e-12:
+            if held is None or quantity > held_qty + 1e-12:
                 raise ValueError(
                     f"cannot sell {quantity} {symbol}, only {held_qty} held "
                     "(the paper venue does not simulate shorting)"
@@ -103,16 +126,12 @@ class PaperVenue:
             self._cash += gross - fee
             self._apply_sell(symbol, quantity, price)
 
-        return Fill(
-            order_id=f"paper-{next(self._ids)}",
-            symbol=symbol,
-            side=side,
-            quantity=quantity,
-            price=price,
-            fee=fee,
-            filled_at=datetime.now(timezone.utc),
-            venue=self.name,
-        )
+    def empty_copy(self) -> PaperVenue:
+        return PaperVenue(self._price_source, self.starting_cash, self.slippage_bps,
+                          self.fee_bps, self.quote_currency)
+
+    def resume_ids(self, count: int) -> None:
+        self._ids = itertools.count(count + 1)
 
     def _apply_buy(self, symbol: str, quantity: float, price: float) -> None:
         existing = self._positions.get(symbol)

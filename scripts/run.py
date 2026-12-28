@@ -28,7 +28,7 @@ from dotenv import load_dotenv
 
 from trader import config as config_module
 from trader import venues as venues_module
-from trader.engine import Engine
+from trader.engine import Engine, PaperRecoveryError
 from trader.journal import Journal
 from trader.risk import KillSwitch, OrderIntent, RiskGuard
 from trader.strategies.crossover import Crossover
@@ -281,6 +281,9 @@ def main() -> int:
         ),
     )
 
+    if not config.is_live:
+        engine.restore_paper()
+
     banner = "LIVE - real money" if config.is_live else "paper"
     print(f"trader up in {banner} mode, venues: {', '.join(sorted(engine.venues))}")
     print(f"halt with: touch {config.paths.halt}")
@@ -318,6 +321,9 @@ def main() -> int:
     while True:
         try:
             tick(engine, config, strategy, history, history_path, args.push, book)
+        except PaperRecoveryError:
+            print("Paper ledger uncertain. Stop and reconcile local state.", file=sys.stderr)
+            return 1
         except Exception as error:
             # One bad tick must not take the process down; the next one may
             # succeed, and a dead process publishes nothing at all.

@@ -228,9 +228,16 @@ class RiskGuard:
         self.state.realised_pnl += realised_pnl
         self.state.orders += 1
 
-        if self.state.realised_pnl <= -abs(self.limits.daily_loss_limit):
+        self.enforce_loss_limit()
+
+    def enforce_loss_limit(self, low_water: float | None = None) -> None:
+        """Also called after a validated recovery, before allowing a new intent."""
+        realised = self.state.realised_pnl
+        if low_water is not None:
+            realised = min(realised, low_water)
+        if realised <= -abs(self.limits.daily_loss_limit):
             self.kill_switch.engage(
-                f"daily loss limit hit: realised {self.state.realised_pnl:,.2f} "
+                f"daily loss limit hit: realised {realised:,.2f} "
                 f"against limit {-abs(self.limits.daily_loss_limit):,.2f}"
             )
 

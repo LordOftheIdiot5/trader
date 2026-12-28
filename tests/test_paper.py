@@ -6,9 +6,17 @@ Where there is a choice, the paper broker has to take the worse side of it.
 
 from __future__ import annotations
 
+import ast
+import json
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from trader.adapters.paper import PaperVenue
+from trader.engine import Engine, PaperRecoveryError
+from trader.journal import Journal
+from trader.risk import KillSwitch, OrderIntent, RiskGuard, RiskLimits
 
 
 def venue(price=100.0, **overrides) -> PaperVenue:
@@ -128,3 +136,246 @@ class TestRefusals:
     def test_unknown_side(self):
         with pytest.raises(ValueError, match="unknown side"):
             venue().market_order("AAPL", "yolo", 1)
+
+
+def desk(tmp_path, prices, *, starting=10000, loss=500, limit=5000):
+    paper = PaperVenue(lambda symbol: prices[symbol], starting, slippage_bps=0, fee_bps=10)
+    limits = RiskLimits(1000, limit, 3, loss, ("AAPL",))
+    return Engine({"paper": paper, "crypto": paper, "alpaca": paper},
+                  RiskGuard(limits, KillSwitch(tmp_path / "HALT")),
+                  Journal(tmp_path / "synthetic.jsonl"))
+
+
+def boot(tmp_path, prices, **options):
+    engine = desk(tmp_path, prices, **options)
+    engine.restore_paper()
+    return engine
+
+
+def simulate(engine, side, quantity, price, route="paper"):
+    return engine.submit(OrderIntent("AAPL", side, quantity, price, route))
+
+
+def test_repeated_recovery_uses_execution_prices_and_preserves_counters(tmp_path):
+    prices = {"AAPL": 100}
+    first = boot(tmp_path, prices)
+    simulate(first, "buy", 2, 100, "alpaca")
+    prices["AAPL"] = 160
+    simulate(first, "buy", 1, 160)
+    prices["AAPL"] = 150
+    simulate(first, "sell", 2, 150, "crypto")
+    for _ in range(2):
+        restored = boot(tmp_path, {})  # no quotes available at restart
+        paper = restored.venues["paper"]
+        assert paper is restored.venues["crypto"]
+        assert paper.positions()["AAPL"].quantity == 1
+        assert paper.positions()["AAPL"].average_price == 120
+        assert paper.cash() == pytest.approx(9939.34)
+        assert paper.realised_pnl == 60
+        assert restored.guard.state == first.guard.state
+        assert restored.guard.state.notional_traded == 660
+    restored = boot(tmp_path, prices, limit=800)
+    assert simulate(restored, "sell", 1, 150) is None
+    restored = boot(tmp_path, prices)
+    assert simulate(restored, "sell", 1, 150).order_id == "paper-4"
+    assert restored.guard.state.realised_pnl == 90
+    assert boot(tmp_path, {}).venues["paper"].positions() == {}
+
+
+def test_rollover_retains_positions_not_yesterdays_risk(tmp_path, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant
+    instant = datetime(2026, 2, 2, 23, 58, tzinfo=timezone.utc)
+    for module in ("trader.engine", "trader.risk", "trader.journal", "trader.adapters.paper"):
+        monkeypatch.setattr(module + ".datetime", Clock)
+    prices = {"AAPL": 100}
+    old = boot(tmp_path, prices)
+    simulate(old, "buy", 2, 100)
+    prices["AAPL"] = 120
+    simulate(old, "sell", 1, 120)
+    instant += timedelta(minutes=5)
+    new = boot(tmp_path, prices)
+    assert new.guard.state.day == instant.date()
+    assert new.guard.state.orders == new.guard.state.notional_traded == new.guard.state.realised_pnl == 0
+    simulate(new, "sell", 1, 120)
+    assert boot(tmp_path, {}).guard.state.realised_pnl == 20
+
+
+def test_loss_stop_persists_and_is_restored_from_fills(tmp_path):
+    prices = {"AAPL": 100}
+    e = boot(tmp_path, prices, loss=10)
+    simulate(e, "buy", 1, 100)
+    prices["AAPL"] = 90
+    e = boot(tmp_path, prices, loss=10)
+    simulate(e, "sell", 1, 90)
+    assert e.guard.kill_switch.engaged
+    assert boot(tmp_path, {}, loss=10).guard.kill_switch.engaged
+    (tmp_path / "HALT").unlink()  # synthetic loss evidence still blocks restart
+    restored = boot(tmp_path, prices, loss=10)
+    assert restored.guard.kill_switch.engaged
+    assert simulate(restored, "buy", 1, 90) is None
+
+
+@pytest.mark.parametrize("damage", ["duplicate", "cut", "lost", "mixed", "tampered", "bad_date",
+                                    "nan", "wrong_cash", "legacy", "bad_checkpoint", "oversell"])
+def test_damage_refuses_without_rewriting(tmp_path, damage):
+    first = boot(tmp_path, {"AAPL": 100})
+    simulate(first, "buy", 1, 100)
+    path = first.journal.path
+    raw = path.read_bytes()
+    marker = path.with_name(path.name + ".paper-state")
+    if damage == "duplicate":
+        path.write_bytes(raw + raw)
+    elif damage == "cut":
+        path.write_bytes(raw[:-1])
+    elif damage == "lost":
+        path.write_bytes(b"")
+    elif damage == "legacy":
+        marker.unlink()
+    elif damage == "bad_checkpoint":
+        marker.write_bytes(b"")
+    elif damage != "wrong_cash":
+        row = json.loads(raw)
+        row.update({"mixed": {"venue": "crypto"}, "bad_date": {"at": "2026-01-01"},
+                    "tampered": {"fee": 0}, "nan": {"price": float("nan")},
+                    "oversell": {"side": "sell"}}[damage])
+        path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    before = path.read_bytes()
+    candidate = desk(tmp_path, {}, starting=9000 if damage == "wrong_cash" else 10000)
+    with pytest.raises(PaperRecoveryError):
+        candidate.restore_paper()
+    assert not candidate.venues["paper"].positions()
+    with pytest.raises(PaperRecoveryError):
+        simulate(candidate, "buy", 1, 100)
+    assert path.read_bytes() == before
+
+
+def test_stale_writer_cannot_append_duplicate(tmp_path):
+    prices = {"AAPL": 100}
+    a, b = boot(tmp_path, prices), boot(tmp_path, prices)
+    simulate(a, "buy", 1, 100)
+    with pytest.raises(PaperRecoveryError):
+        simulate(b, "buy", 1, 100)
+    assert boot(tmp_path, {}).guard.state.orders == 1
+
+
+def test_journal_failure_stops_engine(tmp_path, monkeypatch):
+    e = boot(tmp_path, {"AAPL": 100})
+
+    def fail(*args, **kwargs):
+        raise OSError("test")
+
+    monkeypatch.setattr(e.journal, "fill", fail)
+    with pytest.raises(PaperRecoveryError):
+        simulate(e, "buy", 1, 100)
+    with pytest.raises(PaperRecoveryError):
+        simulate(e, "buy", 1, 100)
+    assert e.guard.kill_switch.engaged
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r", b""])
+def test_complete_lines_only(tmp_path, ending):
+    e = boot(tmp_path, {"AAPL": 100})
+    simulate(e, "buy", 1, 100)
+    path = e.journal.path
+    path.write_bytes(path.read_bytes().rstrip(b"\r\n") + ending)
+    if ending.endswith(b"\n"):
+        assert boot(tmp_path, {}).guard.state.orders == 1
+    else:
+        with pytest.raises(PaperRecoveryError):
+            boot(tmp_path, {})
+
+
+def test_torn_checkpoint_cannot_restart(tmp_path, monkeypatch):
+    e = boot(tmp_path, {"AAPL": 100})
+
+    def interrupted(*args, **kwargs):
+        raise OSError("simulated interruption")
+
+    monkeypatch.setattr(e.journal, "fill", interrupted)
+    with pytest.raises(PaperRecoveryError):
+        simulate(e, "buy", 1, 100)
+    with pytest.raises(PaperRecoveryError):
+        boot(tmp_path, {})
+
+
+def test_recovery_refuses_nonpaper_venues(tmp_path):
+    e = desk(tmp_path, {})
+    e.venues["other"] = object()
+    with pytest.raises(PaperRecoveryError):
+        e.restore_paper()
+    assert not list(tmp_path.iterdir())
+
+
+def test_notes_rejections_and_halt_survive(tmp_path):
+    e = desk(tmp_path, {})
+    e.journal.note("synthetic strategy note")
+    e.guard.kill_switch.engage("operator halt")
+    e.restore_paper()
+    assert simulate(e, "buy", 1, 100) is None
+    again = boot(tmp_path, {})
+    assert again.guard.state.orders == 0
+    assert again.guard.kill_switch.reason() == "operator halt"
+
+
+def test_prior_intraday_breach_survives_subsequent_gain(tmp_path):
+    prices = {"AAPL": 100}
+    e = boot(tmp_path, prices, loss=100)
+    simulate(e, "buy", 2, 100)
+    prices["AAPL"] = 80
+    simulate(e, "sell", 1, 80)
+    prices["AAPL"] = 130
+    simulate(e, "sell", 1, 130)
+    restored = boot(tmp_path, {}, loss=20)
+    assert restored.guard.state.realised_pnl == 10
+    assert restored.guard.kill_switch.engaged
+
+
+def test_precommit_crash_cannot_be_mistaken_for_a_new_ledger(tmp_path, monkeypatch):
+    e = boot(tmp_path, {"AAPL": 100})
+    state = e._ledger.receipt
+    before = state.read_bytes()
+
+    def interrupt(path, target):
+        assert target == state
+        path.write_bytes(b"[1,10")
+        raise OSError("interrupted paper checkpoint")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(PaperRecoveryError):
+            simulate(e, "buy", 1, 100)
+    assert state.read_bytes() == before
+    assert len(list(e.journal.fills())) == 1
+    with pytest.raises(PaperRecoveryError):
+        boot(tmp_path, {})
+    assert state.read_bytes() == before
+
+
+def test_reordered_or_missing_tail_refuses_restart(tmp_path):
+    e = boot(tmp_path, {"AAPL": 100})
+    simulate(e, "buy", 1, 100)
+    simulate(e, "buy", 1, 100)
+    path = e.journal.path
+    a, b = path.read_bytes().splitlines(keepends=True)
+    for data in (b + a, a):
+        path.write_bytes(data)
+        with pytest.raises(PaperRecoveryError):
+            boot(tmp_path, {})
+        assert path.read_bytes() == data
+
+
+def test_runner_recovery_guard_precedes_first_tick():
+    # Inspect startup without invoking the real service or importing its providers.
+    runner = Path(__file__).resolve().parents[1] / "scripts" / "run.py"
+    tree = ast.parse(runner.read_text(encoding="utf-8"))
+    main = next(fn for fn in tree.body if isinstance(fn, ast.FunctionDef) and fn.name == "main")
+    branch, = [node for node in main.body if isinstance(node, ast.If)
+               and ast.unparse(node.test) == "not config.is_live"]
+    assert ast.unparse(branch.body[0]) == "engine.restore_paper()"
+    assert not branch.orelse
+    ticks = [call.lineno for call in ast.walk(main) if isinstance(call, ast.Call)
+             and ast.unparse(call.func) == "tick"]
+    assert ticks and min(ticks) > branch.lineno

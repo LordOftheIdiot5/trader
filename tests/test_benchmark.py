@@ -8,10 +8,14 @@ benchmark that is easier to beat than reality is worse than none: it converts
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from trader.benchmark import MEANINGFUL_DAYS, Benchmark
+from trader.benchmark import (
+    MEANINGFUL_DAYS, Benchmark, EvaluationStep, Holdout, Mark, evaluate_holdout,
+)
 
 
 def bench(tmp_path, cash=10_000.0, **kwargs) -> Benchmark:
@@ -123,3 +127,113 @@ class TestPersistence:
     def test_a_corrupt_file_leaves_it_unstarted_rather_than_wrong(self, tmp_path):
         (tmp_path / "benchmark.json").write_text("{ not json")
         assert not bench(tmp_path).started
+
+
+def synthetic():
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    dates = tuple(start + timedelta(days=i) for i in range(4))
+    plan = Holdout(("A", "B"), start - timedelta(days=1), dates, 100, 300, 0, 0, 0, 30, 200)
+    steps = tuple(EvaluationStep(
+        at, (Mark("A", price, at, at), Mark("B", 100, at, at)),
+        at - timedelta(minutes=1), "hold" if i else "rebalance", (1, 0), 0, price, True
+    ) for i, (at, price) in enumerate(zip(dates, (100, 120, 90, 110))))
+    return plan, steps
+
+
+class TestOfflineHoldout:
+    def test_frozen_benchmarks_and_path(self):
+        plan, rows = synthetic()
+        result = evaluate_holdout(plan, rows)
+        assert result == evaluate_holdout(plan, rows)
+        assert result["samples"] == 4 and result["excluded"] == 0
+        assert result["short_sample"] and "noise" in result["caveat"]
+        assert result["strategy"]["max_drawdown_pct"] == pytest.approx(25)
+        assert result["strategy"]["turnover_pct"] == 100
+        assert result["equal_weight"]["value"] == 105
+        assert result["cash"]["return_pct"] == 0
+        assert result["excess_vs_basket_pct"] == pytest.approx(5)
+        assert result["excess_vs_cash_pct"] == pytest.approx(10)
+
+    def test_round_trip_costs_and_equal_weight_entry(self):
+        plan, rows = synthetic()
+        plan = replace(plan, fee_bps=10, spread_bps=40, slippage_bps=30, operating_cost_per_step=1)
+        # Buy 50, sell 60. One-way rate 0.6% on both legs.
+        rows = (replace(rows[0], units=(0.5, 0), cash=48.7, equity=98.7),
+                replace(rows[1], status="rebalance", units=(0, 0), cash=107.34, equity=107.34),
+                replace(rows[2], units=(0, 0), cash=106.34, equity=106.34),
+                replace(rows[3], units=(0, 0), cash=105.34, equity=105.34))
+        out = evaluate_holdout(plan, rows)
+        s = out["strategy"]
+        assert s["value"] == pytest.approx(105.34)
+        assert s["turnover_pct"] == pytest.approx(110)
+        assert [s[k] for k in ("fees","spread","slippage","operating_cost")] == pytest.approx([.11,.22,.33,4])
+        assert out["equal_weight"]["value"] == pytest.approx(105/1.006)
+        assert out["cash"]["value"] == 100
+
+    def test_tiny_capital_cannot_hide_an_overdraft(self):
+        plan, rows = synthetic()
+        plan = replace(plan, capital=1e-9, max_turnover_pct=200)
+        rows = tuple(replace(row, units=(2e-11, 0), cash=0, equity=row.equity*2e-11) for row in rows)
+        with pytest.raises(ValueError, match="reconciliation_failed"):
+            evaluate_holdout(plan, rows)
+
+    def test_oversized_integer_stops_cleanly(self):
+        plan, rows = synthetic()
+        large = 10**400
+        with pytest.raises(ValueError, match="invalid_limits"):
+            evaluate_holdout(replace(plan, capital=large), rows)
+        q, other = rows[0].marks
+        for bad in (replace(rows[0], marks=(replace(q,price=large),other)),
+                    replace(rows[0], units=(large, 0))):
+            with pytest.raises(ValueError, match="invalid_mark|invalid_position"):
+                evaluate_holdout(plan, (bad, *rows[1:]))
+
+    def test_explicit_all_cash_hold(self):
+        plan, rows = synthetic()
+        rows = tuple(replace(r, units=(0, 0), cash=100, equity=100, status="hold") for r in rows)
+        assert evaluate_holdout(plan, rows)["strategy"]["turnover_pct"] == 0
+
+    @pytest.mark.parametrize("change", [
+        dict(status="partial"), dict(status="failed"), dict(status=None), dict(status=""),
+        dict(status="hold"), dict(risk_ok=False), dict(risk_ok=1), dict(cash=1), dict(equity=99),
+        dict(units=(-1, 0)), dict(units=()), dict(units=(1, 1), equity=200),
+        dict(equity=float("nan")), dict(cash=float("inf")),
+    ])
+    def test_invalid_decisions_or_balances(self, change):
+        plan, rows = synthetic()
+        with pytest.raises(ValueError):
+            evaluate_holdout(plan, (replace(rows[0], **change), *rows[1:]))
+
+    def test_freeze_dates_capital_and_universe(self):
+        plan, rows = synthetic()
+        for change in (dict(capital=101), dict(capital=True), dict(symbols=("A","A")),
+                       dict(symbols=("B","A")), dict(training_end=plan.dates[0]),
+                       dict(dates=plan.dates[::-1]), dict(dates=(plan.dates[0],)*4),
+                       dict(max_age_seconds=-1), dict(fee_bps=-1), dict(spread_bps=float("nan"))):
+            with pytest.raises(ValueError):
+                evaluate_holdout(replace(plan, **change), rows)
+        for bad in (rows[1:], rows[::-1], (rows[0], rows[0], *rows[2:])):
+            with pytest.raises(ValueError):
+                evaluate_holdout(plan, bad)
+
+    def test_missing_future_or_expired_evidence(self):
+        plan, rows = synthetic()
+        row = rows[1]
+        q, other = row.marks
+        for change in (dict(price=0), dict(price=True), dict(price=float("nan")),
+                       dict(available=row.at + timedelta(seconds=1)), dict(available=row.decision_at),
+                       dict(observed=row.at - timedelta(minutes=6)), dict(observed=row.decision_at),
+                       dict(observed=row.at.replace(tzinfo=None)), dict(symbol="B")):
+            with pytest.raises(ValueError, match="invalid_mark|universe_mismatch"):
+                evaluate_holdout(plan, (rows[0], replace(row,marks=(replace(q,**change),other)), *rows[2:]))
+        for bad in (replace(row, marks=(q,)), replace(row, decision_at=row.at),
+                    replace(row, decision_at=row.at-timedelta(minutes=6))):
+            with pytest.raises(ValueError):
+                evaluate_holdout(plan, (rows[0], bad, *rows[2:]))
+
+    def test_stop_at_breach_even_if_recovered_by_end(self):
+        plan, rows = synthetic()
+        for limit in (dict(max_drawdown_pct=24),dict(max_turnover_pct=99)):
+            with pytest.raises(ValueError, match="risk_limit"):
+                evaluate_holdout(replace(plan, **limit), rows)
+        assert evaluate_holdout(replace(plan,max_drawdown_pct=25),rows)["samples"] == 4

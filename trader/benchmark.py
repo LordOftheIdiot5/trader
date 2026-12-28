@@ -24,6 +24,8 @@ Three choices worth stating, because each one could have flattered the desk:
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -149,3 +151,150 @@ class Benchmark:
                      f"treat any difference as noise until about {MEANINGFUL_DAYS}"
             ),
         }
+
+
+@dataclass(frozen=True)
+class Holdout:
+    """One synthetic universe in one currency, with a predeclared marking schedule."""
+    symbols: tuple[str, ...]
+    training_end: datetime
+    dates: tuple[datetime, ...]
+    capital: float
+    max_age_seconds: float
+    fee_bps: float
+    spread_bps: float
+    slippage_bps: float
+    max_drawdown_pct: float
+    max_turnover_pct: float
+    operating_cost_per_step: float = 0.0
+
+
+@dataclass(frozen=True)
+class Mark:
+    symbol: str
+    price: float
+    observed: datetime
+    available: datetime
+
+
+@dataclass(frozen=True)
+class EvaluationStep:
+    """Already simulated long-only positions and an independent cash/equity ledger."""
+    at: datetime
+    marks: tuple[Mark, ...]
+    decision_at: datetime
+    status: str
+    units: tuple[float, ...]  # Same fixed order as the symbols and marks.
+    cash: float
+    equity: float
+    risk_ok: bool
+
+
+def _finite(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _utc(value):
+    return isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() == timezone.utc.utcoffset(None)
+
+
+def evaluate_holdout(plan: Holdout, steps: tuple[EvaluationStep, ...]) -> dict:
+    """Score a full synthetic holdout or raise a bounded stop reason.
+
+    Decisions must precede each execution mark. Costs use mid notional,
+    half the quoted spread on each side, and one fee and slippage charge.
+    Terminal positions are marked, not liquidated. Turnover counts both
+    buys and sells relative to starting capital. No persisted desk state.
+    """
+    if not isinstance(plan, Holdout):
+        raise ValueError("invalid_plan")
+    symbols, dates = plan.symbols, plan.dates
+    if (not isinstance(symbols, tuple) or not symbols or
+            any(not isinstance(s, str) or not s or s != s.strip() for s in symbols) or
+            len(set(symbols)) != len(symbols)):
+        raise ValueError("invalid_universe")
+    if (not isinstance(dates, tuple) or len(dates) < 2 or not _utc(plan.training_end)
+            or not all(map(_utc, dates)) or plan.training_end >= dates[0]
+            or any(a >= b for a, b in zip(dates, dates[1:]))):
+        raise ValueError("invalid_schedule")
+    capital = plan.capital
+    costs = (plan.fee_bps, plan.spread_bps, plan.slippage_bps)
+    if (not all(_finite(x) and x >= 0 for x in (*costs, capital, plan.max_age_seconds,
+            plan.operating_cost_per_step, plan.max_drawdown_pct, plan.max_turnover_pct))
+            or capital <= 0 or plan.max_drawdown_pct > 100):
+        raise ValueError("invalid_limits")
+    if not isinstance(steps, tuple) or len(steps) != len(dates):
+        raise ValueError("incomplete_window")
+    rates = (plan.fee_bps / 10000, plan.spread_bps / 20000, plan.slippage_bps / 10000)
+    rate = sum(rates)
+    if rate >= 1:
+        raise ValueError("invalid_costs")
+
+    tolerance = min(1e-8, capital * 1e-12)
+    previous = (0.0,) * len(symbols)
+    cash = peak = basket_peak = capital
+    turnover = drawdown = basket_drawdown = 0.0
+    previous_time = plan.training_end
+    for i, (date, step) in enumerate(zip(dates, steps)):
+        if not isinstance(step, EvaluationStep) or not _utc(step.at) or step.at != date:
+            raise ValueError("unexpected_step")
+        if step.status not in ("hold", "rebalance") or step.risk_ok is not True:
+            raise ValueError("decision_or_risk_failure")
+        if (not _utc(step.decision_at) or not previous_time <= step.decision_at < date
+                or (date - step.decision_at).total_seconds() > plan.max_age_seconds):
+            raise ValueError("invalid_decision_time")
+        if (not isinstance(step.marks, tuple) or not all(isinstance(q, Mark) for q in step.marks)
+                or tuple(q.symbol for q in step.marks) != symbols):
+            raise ValueError("universe_mismatch")
+        for q in step.marks:
+            if (not _finite(q.price) or q.price <= 0 or not _utc(q.observed) or not _utc(q.available)
+                    or not step.decision_at < q.observed <= q.available <= date
+                    or (date - q.observed).total_seconds() > plan.max_age_seconds):
+                raise ValueError("invalid_mark")
+        if (not isinstance(step.units, tuple) or len(step.units) != len(symbols)
+                or any(not _finite(n) or n < 0 for n in step.units)
+                or (step.status == "hold") != (step.units == previous)):
+            raise ValueError("invalid_position")
+        prices = [q.price for q in step.marks]
+        if i == 0:
+            basket_notional = capital / (1 + rate)
+            basket = [basket_notional / len(symbols) / price for price in prices]
+        held = sum(n*p for n, p in zip(basket, prices))
+        delta = [(n-old)*p for n, old, p in zip(step.units, previous, prices)]
+        traded = sum(map(abs, delta))
+        turnover += traded
+        cash -= sum(delta) + traded*rate + plan.operating_cost_per_step
+        equity = cash + sum(n*p for n, p in zip(step.units, prices))
+        if (not all(map(_finite, (cash, equity, held, turnover, step.cash, step.equity)))
+                or cash < -tolerance or step.cash < 0 or equity <= 0 or held <= 0
+                or not math.isclose(step.cash, cash, abs_tol=tolerance, rel_tol=1e-12)
+                or not math.isclose(step.equity, equity, abs_tol=tolerance, rel_tol=1e-12)):
+            raise ValueError("reconciliation_failed")
+        peak, basket_peak = max(peak, equity), max(basket_peak, held)
+        drawdown = max(drawdown, 100 * ((peak - equity) / peak))
+        basket_drawdown = max(basket_drawdown, 100 * ((basket_peak - held) / basket_peak))
+        if drawdown > plan.max_drawdown_pct or turnover / capital * 100 > plan.max_turnover_pct:
+            raise ValueError("risk_limit")
+        previous, previous_time = step.units, date
+
+    def score(value, amount, loss, overhead=0.0):
+        metrics = dict(value=value, return_pct=(value / capital - 1) * 100,
+                       turnover_pct=amount / capital * 100, max_drawdown_pct=loss,
+                       fees=amount*rates[0], spread=amount*rates[1],
+                       slippage=amount*rates[2], operating_cost=overhead)
+        if not all(map(_finite, metrics.values())):
+            raise ValueError("invalid_result")
+        return metrics
+
+    days = (dates[-1] - dates[0]).total_seconds() / 86400
+    return dict(samples=len(dates), excluded=0, days=days, start=dates[0], end=dates[-1],
+                short_sample=days < MEANINGFUL_DAYS,
+                caveat="Short sample, treat differences as noise" if days < MEANINGFUL_DAYS else "",
+                strategy=score(equity, turnover, drawdown, len(steps)*plan.operating_cost_per_step),
+                equal_weight=score(held, basket_notional, basket_drawdown),
+                cash=score(capital, 0, 0),
+                excess_vs_cash_pct=(equity / capital - 1) * 100,
+                excess_vs_basket_pct=(equity - held) / capital * 100)

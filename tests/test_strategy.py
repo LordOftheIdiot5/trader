@@ -1109,18 +1109,66 @@ def test_intraday_validation_at_read_and_resume():
             intraday_step(damaged, _minute(NOW), NOW)
 
 
+@pytest.mark.parametrize("minutes,index", [(15, 0), (60, 1)])
+def test_intraday_journal_is_detached_and_restarts(minutes, index):
+    from trader.strategy import intraday_step
+
+    receipt = {}
+    t = NOW + timedelta(minutes=minutes)
+    first = t - timedelta(minutes=1)
+    seed = intraday_step(None, _minute(first, 100), first, journal=receipt)
+    assert receipt["mark_relatives"] is None and receipt["previous_as_of"] is None
+    assert all(b["decisions"] == [] for b in receipt["books"])
+    receipt = {}
+    intraday_step(seed, _minute(t, 120), t, journal=receipt)
+    assert {d["reason"] for d in receipt["books"][index]["decisions"]} == {"warmup"}
+    assert set(receipt["mark_relatives"].values()) == {1.2}
+    assert "prices" not in receipt and "history" not in json.dumps(receipt, allow_nan=False)
+
+    pending, end = _intraday_signal(minutes)
+    at = end + timedelta(minutes=1)
+    tick = _minute(at, 135)
+    receipt = {}
+    advanced = intraday_step(json.loads(json.dumps(pending)), tick, at, journal=receipt)
+    assert advanced == intraday_step(pending, tick, at)
+    assert receipt["previous_as_of"] == end.isoformat()
+    assert receipt["as_of"] == at.isoformat() and receipt["observed"] == advanced["observed"]
+    book = receipt["books"][index]
+    assert book["outcomes"] == advanced["report"]["books"][index]["outcomes"]
+    assert len(book["outcomes"]) == 4 and not book["pending"]
+    assert all(o["price"] > 135 and o["fee"] > 0 and o["slippage"] > 0 for o in book["outcomes"])
+    book["outcomes"][0].clear()
+    receipt["observed"].clear()
+    duplicate = {}
+    assert intraday_step(advanced, tick, at, journal=duplicate) == advanced and duplicate == {}
+    gap = {}
+    later = at + timedelta(days=1)
+    intraday_step(advanced, _minute(later, 135), later, journal=gap)
+    assert not gap["books"][index]["outcomes"]
+    assert {d["reason"] for d in gap["books"][index]["decisions"]} == {"gap-reset"}
+
+
 def test_intraday_bounded_history_and_totals():
     from trader.strategy import intraday_step
 
     state = None
+    fills, created = [], set()
     for i in range(1, 150):
         end = NOW + timedelta(minutes=15*i)
         for t in (end - timedelta(minutes=1), end, end + timedelta(minutes=1)):
-            state = intraday_step(state, _minute(t, 100 + (i // 10) % 2), t)
+            receipt = {}
+            state = intraday_step(state, _minute(t, 100 + (i // 10) % 2), t, journal=receipt)
+            book = receipt["books"][0]
+            created.update(d["order_id"] for d in book["decisions"] if d.get("order_id"))
+            fills.extend(o for o in book["outcomes"] if o["status"] == "filled")
     assert len(json.dumps(state)) < 128_000
     assert all(len(x) <= 30 for x in state["books"]["15"]["history"].values())
     active = state["report"]["books"][0]
     assert len(active["outcomes"]) == 20 and active["total_fills"] > 20
+    assert len(fills) == len({o["id"] for o in fills}) == active["total_fills"]
+    assert all(o["id"] in created for o in fills)
+    assert sum(o["fee"] for o in fills) == pytest.approx(active["total_fees"])
+    assert sum(o["slippage"] for o in fills) == pytest.approx(active["total_slippage"])
 
 
 def _csv_batch():

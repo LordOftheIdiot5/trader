@@ -571,6 +571,7 @@ class _IntradayReplay:
         self.requests = {}
         self.pending = {}
         self.outcomes = []
+        self.decisions = None
         self.now = None
 
     def finish(self, symbol, status, **details):
@@ -599,11 +600,23 @@ class _IntradayReplay:
         if old >= start:
             return
         history = self.history[symbol]
+
+        def record(reason, action="skip", **details):
+            if self.decisions is not None:
+                self.decisions.append(dict(symbol=symbol, bar_end=start.isoformat(),
+                                           decision_at=self.now.isoformat(), action=action,
+                                           reason=reason, **details))
+
+        if self.account.engaged:
+            record("halted")
+            return
         if start - old > timedelta(seconds=120) or self.now - start > timedelta(seconds=120):
             history.clear()
+            record("gap-reset")
             return
         history.append(prior)
         if len(history) < (21 if self.interval == 60 else 30) or symbol in self.pending:
+            record("pending" if symbol in self.pending else "warmup")
             return
         venue = self.account.venue
         position = venue.positions().get(symbol)
@@ -612,6 +625,14 @@ class _IntradayReplay:
         if target != held:
             key = f"{self.rule}:{symbol}:{start.isoformat()}"
             self.submit(key, symbol, "buy" if target > held else "sell", abs(target - held))
+        if self.decisions is not None:
+            window = tuple(history)
+            left, right = ((window[-1], window[-21]) if self.interval == 60 else
+                           (sum(window[-10:]) / 10, sum(window) / 30))
+            order = self.pending.get(symbol)
+            record("above" if left > right else "below" if left < right else "equal",
+                   order["side"] if order else "hold" if held else "flat",
+                   held=held, target=target, order_id=order["id"] if order else None)
 
     def quote(self, row):
         import re
@@ -659,7 +680,7 @@ class _IntradayReplay:
         if account.engaged:
             for s in tuple(self.pending):
                 self.finish(s, "halted", reason=account.halt)
-        else:
+        if not account.engaged or self.decisions is not None:
             self.decide(symbol, observed, prior)
         self.observed[symbol] = observed
 
@@ -913,7 +934,7 @@ def intraday_report(state):
     return deepcopy(state["report"])
 
 
-def intraday_step(previous, quotes, now):
+def intraday_step(previous, quotes, now, *, journal=None):
     """Apply one complete batch to both isolated private books before one CAS.
 
     An exact duplicate never changes the report clock. No partial advances or
@@ -937,6 +958,8 @@ def intraday_step(previous, quotes, now):
 
     summaries = []
     for book, prior in zip(books, reports):
+        if journal is not None:
+            book.decisions = []
         account = book.account
         account.guard.state.roll_if_stale(now)
         book.apply(dict(type="clock", at=now.isoformat()))
@@ -963,4 +986,14 @@ def intraday_step(previous, quotes, now):
                  books={str(b.interval): _freeze_book(b) for b in books}, report=report)
     state["digest"] = _checkpoint_digest(state)
     _load_intraday(state)
+    if journal is not None:
+        # Keep only new, normalized events. The checkpoint has a rolling tail.
+        snapshots = [dict(summary, outcomes=book.outcomes, decisions=book.decisions,
+                          realised=book.account.venue.realised_pnl, peak=book.account.peak)
+                     for book, summary in zip(books, summaries)]
+        # Chain individual returns before averaging for a buy-and-hold comparison.
+        relatives = ({s: p / float(previous["prices"][s])
+                      for s, p in marks.account.prices.items()} if previous else None)
+        journal.update(deepcopy(dict(report, books=snapshots, mark_relatives=relatives,
+                                     previous_as_of=previous["report"]["as_of"] if previous else None)))
     return state

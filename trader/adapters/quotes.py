@@ -362,6 +362,10 @@ def _alchemy_marks(raw, *, source, received_at, now, decision_at, previous):
                               observed_at=observed.isoformat(), received_at=received_at.isoformat())
     return tuple(result[a + "/USD"] for a in assets)
 
+INTRADAY_JOURNAL_SCHEMA = """CREATE TABLE IF NOT EXISTS intraday_journal(
+ minute INTEGER PRIMARY KEY, status TEXT NOT NULL, payload TEXT NOT NULL CHECK(json_valid(payload)))"""
+
+
 INTRADAY_SCHEMA = """CREATE TABLE intraday (
  id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL DEFAULT 'off',
  minute INTEGER NOT NULL DEFAULT -1, samples INTEGER NOT NULL DEFAULT 0,
@@ -396,9 +400,13 @@ async def intraday_tick(env, clock):
         return "idle"
     mode, diagnostics, saved = json.loads(row)
     async def stop(status):
-        await db.prepare("UPDATE intraday SET status=?, mode=CASE WHEN ?='blocked' THEN 'off' "
+        write = await db.prepare("UPDATE intraday SET status=?, mode=CASE WHEN ?='blocked' THEN 'off' "
                          "ELSE mode END WHERE id=1 AND minute=? AND mode=?").bind(
                              status, status, minute, mode).run()
+        # Always commit the quota stop first, even during journal outages.
+        if mode == "paper" and write.meta.changes == 1:
+            await db.prepare("INSERT INTO intraday_journal VALUES (?,?,?)").bind(
+                minute, status, json.dumps({"started": start.isoformat()})).run()
         return "blocked" if status == "blocked" else "unavailable"
 
     async def request():
@@ -432,7 +440,8 @@ async def intraday_tick(env, clock):
         stage = "binding-transport"
         error, raw = await asyncio.wait_for(request(), 9)
         if error:
-            return await stop(error)
+            stage = error
+            raise ValueError("Unavailable marks")
         received = clock()
         stage = "late-receipt"
         if not start <= received <= start + timedelta(seconds=10):
@@ -465,7 +474,9 @@ async def intraday_tick(env, clock):
             # The engine additionally checks each individual order's decision
             # against its own mark, even inside a complete four-asset batch.
             stage = "paper-state"
-            updated = intraday_step(state, rows, received)
+            receipt = {"started": start.isoformat()}
+            updated = intraday_step(state, rows, received, journal=receipt)
+            payload = json.dumps(receipt, separators=(",", ":"), allow_nan=False)
             intraday_report(updated)
             saved = json.dumps(updated, separators=(",", ":"), allow_nan=False)
             if len(saved) > 131072:
@@ -475,6 +486,23 @@ async def intraday_tick(env, clock):
         return await stop("timeout")
     except Exception:
         return await stop(stage)
+    if mode == "paper":
+        # D1 batches are transactional. Guard both operations with the same
+        # claim so a late worker cannot append a phantom fill or move state.
+        guard = " WHERE id=1 AND mode='paper' AND minute=? AND status='checking' AND checkpoint=?"
+        claim = (minute, json.loads(row)[2])
+        insert = db.prepare("INSERT INTO intraday_journal SELECT ?,?,? FROM intraday" + guard)
+        advance = db.prepare("UPDATE intraday SET checkpoint=?,status=?" + guard)
+        statements = [insert.bind(minute, status if "books" in receipt else "duplicate", payload, *claim),
+                      advance.bind(saved, status, *claim)]
+        import sys
+        if sys.platform == "emscripten":
+            from pyodide.ffi import to_js
+            statements = to_js(statements)
+        result = await db.batch(statements)
+        if result[0].meta.changes != 1 or result[1].meta.changes != 1:
+            raise ValueError("Checkpoint changed")
+        return status
     write = await db.prepare("UPDATE intraday SET diagnostics=?,checkpoint=?,status=? "
                              "WHERE id=1 AND mode=? AND minute=? AND checkpoint=?").bind(
                                  diagnostics, saved, status, mode, minute, json.loads(row)[2]).run()

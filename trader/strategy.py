@@ -617,7 +617,6 @@ class _IntradayReplay:
         import re
         from datetime import timedelta
         from decimal import Decimal
-        from .risk import RiskRejection
 
         if (type(row) is not dict or set(row) != {"source", "symbol", "price", "observed_at", "received_at"}
                 or row["source"] != "alchemy" or row["symbol"] not in self.account.symbols
@@ -639,10 +638,18 @@ class _IntradayReplay:
         self.raw_prices[symbol] = Decimal(row["price"])
         account.prices[symbol] = price
         account.mark()
+        self.settle(symbol, observed, prior, batch=False)
+
+    def settle(self, symbol, observed, prior, *, batch):
+        from datetime import timedelta
+        from .risk import RiskRejection
+
+        account = self.account
         order = self.pending.get(symbol)
         if order and not account.engaged and observed > _intraday_time(order["decision_at"]):
             # Missing marks on other holdings must never make the book look safer.
-            if all(s == symbol or self.now - self.observed[s] <= ttl for s in account.venue.positions()):
+            if batch or all(s == symbol or self.now - self.observed[s] <= timedelta(seconds=120)
+                            for s in account.venue.positions()):
                 try:
                     fill = account.execute(order, self.now)
                 except RiskRejection as exc:
@@ -714,3 +721,246 @@ def replay_intraday(interval_minutes, events):
                 pending=list(book.pending.values()), outcomes=book.outcomes,
                 readiness={s: len(history) for s, history in book.history.items()},
                 halted=account.engaged, reason=account.halt)
+
+
+# Private paper checkpoints are intentionally independent of the daily ledger.
+# The checksum detects accidental changes. Access control belongs to the caller.
+def _checkpoint_digest(value):
+    import hashlib
+
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    if len(data) > 120_000:
+        raise ValueError("Oversized intraday checkpoint")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _valid_tick(condition):
+    if not condition:
+        raise ValueError("Invalid intraday checkpoint or observation")
+
+
+def _tick_number(value, low=0, high=1e18):
+    _valid_tick(type(value) in (int, float) and low <= value <= high)
+    return value
+
+
+def _check_auto_order(order, book, *, resolved):
+    from datetime import timedelta
+
+    symbol = order["symbol"]
+    keys = {"id", "symbol", "quantity", "side", "decision_at", "expires_at"}
+    start = _intraday_time(order["decision_at"])
+    end = _intraday_time(order["expires_at"])
+    bar = start.replace(minute=start.minute // book.interval * book.interval, second=0, microsecond=0)
+    _valid_tick(symbol in book.account.symbols and order["side"] in ("buy", "sell")
+                and order["id"] == f"{book.rule}:{symbol}:{bar.isoformat()}"
+                and _tick_number(order["quantity"]) > 0 and start <= book.now
+                and end == start + timedelta(minutes=5))
+    if resolved:
+        keys.update(("status", "resolved_at"))
+        at = _intraday_time(order["resolved_at"])
+        status = order["status"]
+        _valid_tick(start <= at <= book.now and (at >= end) == (status == "expired"))
+        if status == "filled":
+            keys.update(("observed_at", "price", "fee", "slippage"))
+            observed = _intraday_time(order["observed_at"])
+            _valid_tick(start < observed <= at and at - observed <= timedelta(seconds=120))
+            for key in ("price", "fee", "slippage"):
+                _valid_tick(_tick_number(order[key]) > 0)
+        elif status in ("halted", "rejected"):
+            keys.add("reason")
+            _valid_tick(order["reason"] == ("Risk limit" if status == "rejected" else book.account.halt))
+        else:
+            _valid_tick(status == "expired")
+    else:
+        held = book.account.venue.positions().get(symbol)
+        _valid_tick(not book.account.engaged and book.now < end and
+                    len(book.history[symbol]) >= (21 if book.interval == 60 else 30) and
+                    ((order["side"] == "buy" and not held) or
+                     (order["side"] == "sell" and held and held.quantity == order["quantity"])))
+    _valid_tick(set(order) == keys)
+
+
+def _freeze_book(book):
+    account = book.account
+    venue, risk = account.venue, account.guard.state
+    return dict(history={s: list(history) for s, history in book.history.items()},
+                averages={s: p.average_price for s, p in venue.positions().items()},
+                realised=venue.realised_pnl, peak=account.peak,
+                daily=dict(notional=risk.notional_traded, orders=risk.orders, pnl=risk.realised_pnl))
+
+
+def _book_report(book, prior):
+    account = book.account
+    venue = account.venue
+    filled = [o for o in book.outcomes if o["status"] == "filled"]
+    for order in book.outcomes:
+        if order["status"] == "rejected":
+            order["reason"] = "Risk limit"
+        elif order["status"] == "halted":
+            order["reason"] = account.halt
+    return dict(interval_minutes=book.interval, rule=book.rule,
+                cash=venue.cash(), equity=venue.equity(),
+                holdings={s: p.quantity for s, p in venue.positions().items()},
+                pending=list(book.pending.values()), outcomes=(prior.get("outcomes", []) + book.outcomes)[-20:],
+                readiness={s: len(history) for s, history in book.history.items()},
+                halted=account.engaged, reason=account.halt,
+                total_fills=prior.get("total_fills", 0) + len(filled),
+                total_fees=prior.get("total_fees", 0) + sum(o["fee"] for o in filled),
+                total_slippage=prior.get("total_slippage", 0) + sum(o["slippage"] for o in filled))
+
+
+def _resume_book(interval, saved, report, now, marks):
+    import math
+    from .risk import DayState
+
+    book = _IntradayReplay(interval)
+    account = book.account
+    venue = account.venue
+    book.now = now
+    book.observed = marks.observed.copy()
+    book.raw_prices = marks.raw_prices.copy()
+    account.prices.update(marks.account.prices)
+    for s in account.symbols:
+        history = saved["history"][s]
+        _valid_tick(type(history) is list and len(history) <= 30)
+        for price in history:
+            _valid_tick(_tick_number(price, high=1e12) > 0)
+        book.history[s].extend(history)
+    account.peak = _tick_number(saved["peak"], 100_000)
+    account.halt = report["reason"]
+    _valid_tick(account.halt in (None, "5% peak drawdown", "Daily loss limit"))
+    venue._cash = _tick_number(report["cash"])
+    venue.realised_pnl = _tick_number(saved["realised"], -1e18)
+    for s, amount in sorted(report["holdings"].items()):
+        average = saved["averages"][s]
+        _valid_tick(s in account.symbols and _tick_number(amount) > 0 and _tick_number(average) > 0)
+        venue._positions[s] = Position(s, amount, average)
+    risk = saved["daily"]
+    _valid_tick(type(risk["orders"]) is int and 0 <= risk["orders"] <= 384)
+    account.guard.state = DayState(now.date(), _tick_number(risk["notional"], high=30_000),
+                                   _tick_number(risk["pnl"], -1e18), risk["orders"])
+    _valid_tick(venue.equity() <= account.peak and
+                (account.engaged or (venue.equity() > account.peak * .95 and risk["pnl"] > -5000)))
+    outcomes = report["outcomes"]
+    _valid_tick(type(outcomes) is list and len(outcomes) <= 20)
+    for order in outcomes:
+        _check_auto_order(order, book, resolved=True)
+    for order in report["pending"]:
+        _check_auto_order(order, book, resolved=False)
+        book.pending[order["symbol"]] = order.copy()
+    orders = outcomes + report["pending"]
+    _valid_tick(len({o["id"] for o in orders}) == len(orders))
+    filled = [o for o in outcomes if o["status"] == "filled"]
+    count = report["total_fills"]
+    _valid_tick(type(count) is int and max(len(filled), risk["orders"]) <= count <= 10**10)
+    for field in ("fee", "slippage"):
+        total = _tick_number(report["total_fees" if field == "fee" else "total_slippage"])
+        _valid_tick(total + 1e-8 >= sum(o[field] for o in filled))
+    basis = sum(p.notional for p in venue.positions().values())
+    _valid_tick(math.isclose(venue.cash() + basis + report["total_fees"],
+                             venue.starting_cash + venue.realised_pnl, abs_tol=1.e-6)
+                and risk["notional"] <= report["total_fees"] * 1000 + 1e-6)
+    _valid_tick(_checkpoint_digest(_freeze_book(book)) == _checkpoint_digest(saved)
+                and _checkpoint_digest(_book_report(book, report)) == _checkpoint_digest(report))
+    return book
+
+
+def _validated_marks(quotes, now):
+    from datetime import timezone
+
+    marks = _IntradayReplay(15)
+    _valid_tick(type(now) is datetime and now.tzinfo == timezone.utc and
+                type(quotes) is tuple and len(quotes) == 4)
+    marks.now = now
+    for symbol, row in zip(marks.account.symbols, quotes):
+        _valid_tick(type(row) is dict and row.get("symbol") == symbol)
+        marks.quote(row)
+    return marks
+
+
+def _load_intraday(state):
+    from .adapters.paper import IntradayAccount
+
+    try:
+        _valid_tick(type(state) is dict and set(state) == {"version", "observed", "prices", "books", "report", "digest"}
+                    and type(state["version"]) is int and state["version"] == 1
+                    and _checkpoint_digest({k: v for k, v in state.items() if k != "digest"}) == state["digest"])
+        report = state["report"]
+        at = report["as_of"]
+        now = _intraday_time(at)
+        _valid_tick(type(report) is dict and set(report) == {"version", "mode", "currency", "as_of", "observed", "books"}
+                    and type(report["version"]) is int and report["version"] == 1
+                    and report["mode"] == "paper" and report["currency"] == "USD"
+                    and report["observed"] == state["observed"] and at == now.isoformat()
+                    and set(state["observed"]) == set(state["prices"]) == set(IntradayAccount.symbols)
+                    and set(state["books"]) == {"15", "60"}
+                    and type(report["books"]) is list and len(report["books"]) == 2)
+        marks = _validated_marks(tuple(dict(symbol=s, source="alchemy", price=state["prices"][s],
+                                            received_at=at, observed_at=state["observed"][s])
+                                       for s in IntradayAccount.symbols), now)
+        return [_resume_book(interval, state["books"][str(interval)], row, now, marks)
+                for interval, row in zip((15, 60), report["books"])]
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError, RecursionError):
+        raise ValueError("Invalid intraday checkpoint") from None
+
+
+def intraday_report(state):
+    """Return the bounded owner projection only after validating both books."""
+    from copy import deepcopy
+
+    _load_intraday(state)
+    return deepcopy(state["report"])
+
+
+def intraday_step(previous, quotes, now):
+    """Apply one complete batch to both isolated private books before one CAS.
+
+    An exact duplicate never changes the report clock. No partial advances or
+    stale substitutions. Missing intervals reset the affected signal history.
+    """
+    from copy import deepcopy
+
+    marks = _validated_marks(quotes, now)
+    if previous is None:
+        books = [_IntradayReplay(n) for n in (15, 60)]
+        reports = [{}, {}]
+    else:
+        books = _load_intraday(previous)
+        reports = previous["report"]["books"]
+        last = books[0]
+        _valid_tick(now >= last.now)
+        if marks.observed == last.observed:
+            _valid_tick(marks.raw_prices == last.raw_prices)
+            return deepcopy(previous)
+        _valid_tick(now > last.now and all(t > last.observed[s] for s, t in marks.observed.items()))
+
+    summaries = []
+    for book, prior in zip(books, reports):
+        account = book.account
+        account.guard.state.roll_if_stale(now)
+        book.apply(dict(type="clock", at=now.isoformat()))
+        # Mark the entire batch before settling anything. A loss on the
+        # fourth symbol must stop even an order for the first.
+        prices = account.prices.copy()
+        account.prices.update(marks.account.prices)
+        account.mark()
+        book.raw_prices.update(marks.raw_prices)
+        for s, t in marks.observed.items():
+            book.settle(s, t, prices.get(s), batch=True)
+        # Canonical position iteration makes D1 JSON key order irrelevant.
+        account.venue._positions = dict(sorted(account.venue.positions().items()))
+        account.mark()
+        if account.engaged and account.halt != "5% peak drawdown":
+            account.halt = "Daily loss limit"
+        summaries.append(_book_report(book, prior))
+
+    observed = {s: t.isoformat() for s, t in marks.observed.items()}
+    report = dict(version=1, mode="paper", currency="USD", as_of=now.isoformat(),
+                  observed=observed.copy(), books=summaries)
+    state = dict(version=1, observed=observed,
+                 prices={s: format(p, "f") for s, p in marks.raw_prices.items()},
+                 books={str(b.interval): _freeze_book(b) for b in books}, report=report)
+    state["digest"] = _checkpoint_digest(state)
+    _load_intraday(state)
+    return state

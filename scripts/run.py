@@ -117,6 +117,72 @@ def _research_modules(repo):
         yield name, data.encode()
 
 
+
+def intraday_worker(argv):
+    """Export the isolated service only. No broker, daily DB, or public handler."""
+    import ast
+    parser = argparse.ArgumentParser(prog="run.py intraday-worker", allow_abbrev=False)
+    parser.add_argument("destination", type=Path)
+    repo = Path(__file__).resolve().parent.parent
+    dest = parser.parse_args(argv).destination.resolve()
+    if dest == repo or repo in dest.parents:
+        parser.error("Use a new directory outside this repository")
+    sources = {}
+    for name in ("trader/__init__.py", "trader/risk.py", "trader/strategy.py",
+                 "trader/adapters/__init__.py", "trader/adapters/base.py",
+                 "trader/adapters/paper.py", "trader/adapters/quotes.py"):
+        path = repo/name
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError("Expected regular module")
+        code = path.read_bytes()
+        if name.endswith("/quotes.py"):
+            allowed = {"_alchemy_marks", "intraday_tick"}
+            parts = [n for n in ast.parse(code).body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and n.name in allowed]
+            if len(parts) != 2 or {n.name for n in parts} != allowed:
+                raise ValueError("Unexpected quote module")
+            code = ("import json\n" + "\n".join(ast.unparse(n) for n in parts)).encode()
+        sources[name] = code
+    sources["worker.py"] = b"""import json
+from datetime import datetime, timezone
+from workers import WorkerEntrypoint, Response
+from trader.adapters.quotes import intraday_tick
+from trader.strategy import intraday_report
+
+
+class Default(WorkerEntrypoint):
+    async def scheduled(self, controller, *args):
+        result = await intraday_tick(self.env, lambda: datetime.now(timezone.utc))
+        if result not in ('recorded', 'idle', 'checked'):
+            raise RuntimeError("Paper observations unavailable")
+
+    async def fetch(self, request):
+        headers = {"Cache-Control":"private, no-store", "Content-Type":"application/json"}
+        if request.method != "GET" or request.url != "https://intraday.internal/report":
+            return Response("{}", status=404, headers=headers)
+        try:
+            sql = "SELECT checkpoint FROM intraday WHERE id=1 AND mode='paper' AND status='recorded'"
+            raw = await self.env.INTRADAY_DB.prepare(sql).first("checkpoint")
+            report = intraday_report(json.loads(raw))
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(report["as_of"])
+            if 0 <= age.total_seconds() <= 300:
+                return Response(json.dumps(report, allow_nan=False), headers=headers)
+        except Exception:
+            pass
+        return Response("{}", status=503, headers=headers)
+"""
+    for name, code in sources.items():
+        compile(code, name, "exec")
+    dest.mkdir(mode=0o700, exist_ok=False)
+    for name, code in sources.items():
+        (dest/name).parent.mkdir(parents=True, exist_ok=True)
+        (dest/name).write_bytes(code)
+    return 0
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["intraday-worker"]:
+    raise SystemExit(intraday_worker(sys.argv[2:]))
+
 def paper_worker(argv):
     """Create a fresh source directory offline. No cloud access or live adapters."""
     parser = argparse.ArgumentParser(prog="run.py paper-worker", allow_abbrev=False)

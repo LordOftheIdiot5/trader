@@ -291,6 +291,14 @@ def volume_confirmations(ledger, rows, as_of):
 
 
 def alchemy_paper_quotes(raw, *, source, received_at, now, decision_at, previous):
+    """Order-specific eligibility. Only the polling adapter can read marks without an order."""
+    if decision_at is None:
+        raise ValueError("Expected paper order time")
+    return _alchemy_marks(raw, source=source, received_at=received_at, now=now,
+                          decision_at=decision_at, previous=previous)
+
+
+def _alchemy_marks(raw, *, source, received_at, now, decision_at, previous):
     """Validate one private Alchemy by-symbol response. No network or account access.
 
     The trusted caller stamps the transport and UTC receipt outside the payload,
@@ -320,8 +328,10 @@ def alchemy_paper_quotes(raw, *, source, received_at, now, decision_at, previous
 
     check(source == "alchemy" and isinstance(raw, str) and 0 < len(raw) <= 32768)
     check(all(isinstance(t, datetime) and t.tzinfo == timezone.utc
-              for t in (received_at, now, decision_at)))
-    check(decision_at < received_at <= now)
+              for t in (received_at, now)))
+    check(received_at <= now)
+    if decision_at is not None:
+        check(isinstance(decision_at, datetime) and decision_at.tzinfo == timezone.utc and decision_at < received_at)
     try:
         doc = json.loads(raw, object_pairs_hook=unique)
     except (RecursionError, ValueError):
@@ -345,9 +355,99 @@ def alchemy_paper_quotes(raw, *, source, received_at, now, decision_at, previous
         check(isinstance(price, str) and re.fullmatch(
             r"(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,18})?", price) and Decimal(price) > 0)
         observed = utc(row["lastUpdatedAt"])
-        check(decision_at < observed <= received_at and now - observed <= timedelta(seconds=120))
+        check((decision_at is None or decision_at < observed) and observed <= received_at and now - observed <= timedelta(seconds=120))
         if previous:
             check(utc(previous[symbol]) < observed)
         result[symbol] = dict(symbol=symbol, price=price, source=source,
                               observed_at=observed.isoformat(), received_at=received_at.isoformat())
     return tuple(result[a + "/USD"] for a in assets)
+
+INTRADAY_SCHEMA = """CREATE TABLE intraday (
+ id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL DEFAULT 'off',
+ minute INTEGER NOT NULL DEFAULT -1, samples INTEGER NOT NULL DEFAULT 0,
+ diagnostics TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'idle',
+ checkpoint TEXT NOT NULL DEFAULT 'null')"""
+
+
+async def intraday_tick(env, clock):
+    """Claim one UTC minute before the single private request. Never retry a billable fetch.
+
+    Start with one row in mode 'check' and the PaperPriceCheck binding. After
+    verification an operator switches the binding to PaperPriceFeed and the
+    row to 'paper'. Disable by setting mode='off'. No daily ledger access.
+    """
+    import asyncio
+    import math
+    from datetime import datetime, timezone, timedelta
+    from ..strategy import intraday_report, intraday_step
+    db = env.INTRADAY_DB
+    start = clock()
+    if start.tzinfo != timezone.utc:
+        raise ValueError("Expected UTC")
+    minute = int(start.timestamp() // 60)
+    row = await db.prepare(
+        "UPDATE intraday SET minute=?, status='checking', samples=samples+(mode='check') "
+        "WHERE id=1 AND minute<? AND (mode='paper' OR (mode='check' AND samples<3)) "
+        "RETURNING json_array(mode,diagnostics,checkpoint) AS prior"
+    ).bind(minute, minute).first("prior")
+    if row is None:
+        return "idle"
+    mode, diagnostics, saved = json.loads(row)
+    async def stop(status):
+        await db.prepare("UPDATE intraday SET status=?, mode=CASE WHEN ?='blocked' THEN 'off' "
+                         "ELSE mode END WHERE id=1 AND minute=? AND mode=?").bind(
+                             status, status, minute, mode).run()
+        return status
+
+    async def request():
+        response = await env.PRICES.fetch("https://prices.internal/v1/marks", redirect="error")
+        if response.status in (401, 403, 429):
+            return None
+        if response.status != 200 or getattr(response, "redirected", True):
+            raise ValueError("Ineligible source")
+        return await response.text()
+
+    try:
+        state = json.loads(saved)
+        if state is not None:
+            intraday_report(state)
+        raw = await asyncio.wait_for(request(), 9)
+        if raw is None:
+            return await stop("blocked")
+        received = clock()
+        if not start <= received <= start + timedelta(seconds=10) or len(raw) > 32768:
+            raise ValueError("Late receipt")
+        if mode == "check":
+            result = json.loads(raw)
+            ages = result["ageSeconds"]
+            at = datetime.fromisoformat(result["at"])
+            if (result["status"] != "fresh" or at.tzinfo != timezone.utc or
+                    abs((received-at).total_seconds()) > 10 or
+                    set(ages) != {"BTC", "ETH", "SOL", "XRP"} or any(
+                    type(age) not in (float, int) or not math.isfinite(age) or
+                    not 0 <= age <= 120 for age in ages.values())):
+                raise ValueError("Bad diagnostic")
+            samples = json.loads(diagnostics)
+            samples.append(dict(at=at.isoformat(), ages=ages))
+            diagnostics = json.dumps(samples[-3:], allow_nan=False)
+            status = "checked"
+        else:
+            rows = _alchemy_marks(raw, source="alchemy", now=received,
+                                        decision_at=None,
+                                        received_at=received, previous=state["observed"] if state else {})
+            # The engine additionally checks each individual order's decision
+            # against its own mark, even inside a complete four-asset batch.
+            updated = intraday_step(state, rows, received)
+            intraday_report(updated)
+            saved = json.dumps(updated, separators=(",", ":"), allow_nan=False)
+            if len(saved) > 131072:
+                raise ValueError("Checkpoint too large")
+            status = "recorded"
+    except Exception:
+        return await stop("unavailable")
+    write = await db.prepare("UPDATE intraday SET diagnostics=?,checkpoint=?,status=? "
+                             "WHERE id=1 AND mode=? AND minute=? AND checkpoint=?").bind(
+                                 diagnostics, saved, status, mode, minute, json.loads(row)[2]).run()
+    if write.meta.changes != 1:
+        raise ValueError("Checkpoint changed")
+    return status

@@ -990,3 +990,134 @@ def test_sell_and_replay_all_assets():
     assert len(book["outcomes"]) == 8
     assert not book["holdings"] and not book["pending"]
     assert book["cash"] == pytest.approx(100_000 - 4 * 0.4)
+
+
+# One complete synthetic API batch. No provider or ledger access.
+def _minute(at, price=100, *, lag=0):
+    return tuple(_tick(at, price, asset + "/USD", lag)["quote"]
+                 for asset in ("BTC", "ETH", "SOL", "XRP"))
+
+
+def _intraday_signal(minutes):
+    from trader.strategy import intraday_step
+
+    state = None
+    for i in range(1, (30 if minutes == 15 else 21) + 1):
+        end = NOW + timedelta(minutes=i*minutes)
+        for t in (end - timedelta(minutes=1), end):
+            state = intraday_step(state, _minute(t, 100+i), t)
+    return state, end
+
+
+@pytest.mark.parametrize("minutes,index", [(15, 0), (60, 1)])
+def test_intraday_restart_and_single_fill(minutes, index):
+    from trader.strategy import intraday_report, intraday_step
+
+    pending, end = _intraday_signal(minutes)
+    book = intraday_report(pending)["books"][index]
+    assert book["interval_minutes"] == minutes and book["total_fills"] == 0
+    assert len(book["pending"]) == 4
+    before = json.dumps(pending, sort_keys=True)
+    later = end + timedelta(seconds=60)
+    tick = _minute(later, 135)
+    advanced = intraday_step(json.loads(before), tick, later)
+    assert advanced == intraday_step(pending, tick, later)
+    assert before == json.dumps(pending, sort_keys=True)
+    assert intraday_step(advanced, tick, later + timedelta(seconds=1)) == advanced
+    public = intraday_report(advanced)
+    assert set(public) == {"version", "mode", "currency", "as_of", "observed", "books"}
+    assert public["as_of"] == later.isoformat()
+    book = public["books"][index]
+    assert book["total_fills"] == 4 and not book["pending"]
+    assert 0 < book["total_fees"] and 0 < book["total_slippage"]
+    assert all(o["status"] == "filled" and o["decision_at"] < o["observed_at"]
+               for o in book["outcomes"])
+    assert not public["books"][1-index]["total_fills"]
+    book.clear()
+    assert intraday_report(advanced)["books"][index]["total_fills"] == 4
+
+
+def test_intraday_delays_expiry_gaps_and_sticky_drawdown():
+    from trader.strategy import intraday_report, intraday_step
+
+    state, end = _intraday_signal(15)
+    # An earlier observed mark arriving late is never an execution mark.
+    stamp = end + timedelta(minutes=1)
+    delayed = intraday_step(state, _minute(stamp, 130, lag=60), stamp)
+    assert delayed == state
+    after = end + timedelta(minutes=5)
+    expired = intraday_step(delayed, _minute(after), after)
+    assert [o["status"] for o in expired["report"]["books"][0]["outcomes"]] == ["expired"]*4
+    tomorrow = end + timedelta(days=1)
+    gap = intraday_step(expired, _minute(tomorrow), tomorrow)
+    assert not any(gap["report"]["books"][0]["readiness"].values())
+
+    filled = intraday_step(state, _minute(stamp), stamp)
+    crashed = stamp + timedelta(minutes=1)
+    # Orders were sized at 130 and filled at 100. A drop to 20 loses
+    # about 4.94% including costs. At 15 it exceeds 5%.
+    near = intraday_step(filled, _minute(crashed, 20), crashed)
+    assert not intraday_report(near)["books"][0]["halted"]
+    stopped = intraday_step(filled, _minute(crashed, 15), crashed)
+    restarted = intraday_step(json.loads(json.dumps(stopped)), _minute(tomorrow), tomorrow)
+    book, other = intraday_report(restarted)["books"]
+    assert book["halted"] and book["reason"] == "5% peak drawdown"
+    assert not book["pending"] and book["total_fills"] == 4 and not other["halted"]
+    assert restarted["books"]["15"]["daily"]["orders"] == 0
+
+
+def test_intraday_rejects_invalid_batches_without_advancing():
+    from trader.strategy import intraday_step
+
+    state = intraday_step(None, _minute(NOW), NOW)
+    before = json.dumps(state)
+    later = NOW + timedelta(minutes=1)
+    ticks = _minute(later)
+    for batch in (ticks[:-1], ticks[::-1], ticks[:-1] + _minute(NOW)[-1:],
+                  _minute(NOW, 101), _minute(later, lag=121), _minute(later, lag=-1)):
+        with pytest.raises(ValueError):
+            intraday_step(state, batch, later)
+    with pytest.raises(ValueError):
+        intraday_step(state, _minute(NOW - timedelta(seconds=1)), NOW - timedelta(seconds=1))
+    with pytest.raises(ValueError):
+        intraday_step(state, ticks, later.replace(tzinfo=None))
+    assert json.dumps(state) == before
+
+
+def test_intraday_validation_at_read_and_resume():
+    from trader.strategy import _checkpoint_digest, intraday_report, intraday_step
+
+    state = intraday_step(None, _minute(NOW), NOW)
+    for mutate in (
+        lambda s: s["books"]["15"]["history"].update({"BTC/USD": [42]*31}),
+        lambda s: s["report"]["books"][0].update(cash=101_000, equity=101_000),
+        lambda s: s["books"]["60"]["daily"].update(orders=-1),
+        lambda s: s["report"]["books"][1].update(halted="false"),
+        lambda s: s.update(version=2),
+        lambda s: s["report"].update(unexpected=True),
+        lambda s: s["report"]["books"][1].update(pending=[{}]),
+    ):
+        damaged = json.loads(json.dumps(state))
+        mutate(damaged)
+        with pytest.raises(ValueError):
+            intraday_report(damaged)
+        del damaged["digest"]
+        damaged["digest"] = _checkpoint_digest(damaged)
+        with pytest.raises(ValueError):
+            intraday_report(damaged)
+        with pytest.raises(ValueError):
+            intraday_step(damaged, _minute(NOW), NOW)
+
+
+def test_intraday_bounded_history_and_totals():
+    from trader.strategy import intraday_step
+
+    state = None
+    for i in range(1, 150):
+        end = NOW + timedelta(minutes=15*i)
+        for t in (end - timedelta(minutes=1), end, end + timedelta(minutes=1)):
+            state = intraday_step(state, _minute(t, 100 + (i // 10) % 2), t)
+    assert len(json.dumps(state)) < 128_000
+    assert all(len(x) <= 30 for x in state["books"]["15"]["history"].values())
+    active = state["report"]["books"][0]
+    assert len(active["outcomes"]) == 20 and active["total_fills"] > 20

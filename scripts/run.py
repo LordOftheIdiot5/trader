@@ -56,7 +56,7 @@ export default {
     if(!rows.success || !Array.isArray(rows.results)) throw Error();
     return Response.json(rows.results,{headers});
    }
-   if (!/^\/data\/(company-(?:directory|intelligence)-v1|news-(?:store|universe)\/\d{4}-\d{2})\.json$/.test(url.pathname))
+   if (!/^\/data\/(company-(?:directory|intelligence|issuer-daily)-v1|news-(?:store|universe)\/\d{4}-\d{2})\.json$/.test(url.pathname))
     return new Response(null,{status:404});
    const source=await fetch("https://stocks.nordl.dev"+url.pathname,{redirect:"error"});
    if(source.status!==200 || source.redirected) throw Error();
@@ -90,7 +90,7 @@ def _research_modules(repo):
             "_research_time", "_market_ratios", "crypto_research"},
         "trader/desk/research.py": {
             "IssuerReceipt", "_pin", "_check", "_public", "_listed_sources",
-            "_snapshot_counts", "audit_issuer_snapshot"},
+            "_daily_counts", "_snapshot_counts", "audit_issuer_snapshot"},
     }
     if b"def private_research_pass(" in (repo/"trader/strategy.py").read_bytes():
         modules["trader/adapters/quotes.py"].add("committed_crypto_inputs")

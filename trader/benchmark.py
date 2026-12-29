@@ -298,3 +298,180 @@ def evaluate_holdout(plan: Holdout, steps: tuple[EvaluationStep, ...]) -> dict:
                 cash=score(capital, 0, 0),
                 excess_vs_cash_pct=(equity / capital - 1) * 100,
                 excess_vs_basket_pct=(equity - held) / capital * 100)
+
+
+# A private, append-only paper experiment. This path has no venue factory,
+# credential loading, network client, publication hook or live-mode argument.
+_TRIAL = {"bitcoin": "BTC", "ethereum": "ETH", "solana": "SOL", "xrp": "XRP"}
+
+
+def _daily_closes(doc, today):
+    from datetime import date, timedelta
+    if (not isinstance(doc, dict) or doc.get("provider") != "Alchemy Prices API"
+            or doc.get("currency") != "USD" or not isinstance(doc.get("assets"), dict)):
+        raise ValueError("Expected Nordl daily USD observations")
+    cutoff = today - timedelta(days=1)
+    marks = {}
+    for key, symbol in _TRIAL.items():
+        asset = doc["assets"].get(key)
+        if (not isinstance(asset, dict) or asset.get("symbol") != symbol
+                or sum(isinstance(x, dict) and x.get("symbol") == symbol
+                       for x in doc["assets"].values()) != 1):
+            raise ValueError("Missing or ambiguous asset")
+        rows = asset.get("days")
+        if not isinstance(rows, list) or not rows or asset.get("latest") != rows[-1]:
+            raise ValueError("Inconsistent latest observation")
+        previous = None
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("day"), str):
+                raise ValueError("Missing observation")
+            d = date.fromisoformat(row["day"])
+            value = row.get("close")
+            if (d.isoformat() != row["day"] or d > cutoff or (previous and d <= previous)
+                    or row.get("asOf") != (d + timedelta(days=1)).isoformat() + "T00:00:00Z"
+                    or type(value) not in (float, int) or not 0 < value < 1e15):
+                raise ValueError("Invalid or unfinished close")
+            marks.setdefault(d, {})[symbol+"/USD"] = float(value)
+            previous = d
+        if previous != cutoff:
+            raise ValueError("Stale close")
+    window = [cutoff - timedelta(days=i) for i in reversed(range(30))]
+    if any(len(marks.get(d, {})) != len(_TRIAL) for d in window):
+        raise ValueError("Need 30 consecutive complete dates")
+    return marks, window
+
+
+def _unique_trial_fields(pairs):
+    obj = dict(pairs)
+    if len(pairs) != len(obj):
+        raise ValueError("Ambiguous fields in trial snapshot")
+    return obj
+
+
+def _compact(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _trial_rows(records, switch):
+    """Replay each prior decision, then settle it only against the following close."""
+    from dataclasses import replace
+    from datetime import timedelta
+    from .adapters.paper import PaperVenue
+    from .risk import RiskGuard, RiskLimits, RiskRejection
+    from .strategies.crossover import Crossover
+    from .strategy import Context, PriceHistory
+
+    symbols = tuple(s+"/USD" for s in _TRIAL.values())
+    initial = 100000.0
+    limits = RiskLimits(max_order_notional=10000, max_daily_notional=30000,
+                        max_open_positions=5, daily_loss_limit=5000,
+                        symbol_allowlist=symbols, allow_short=False, slippage_bps=50)
+    risk = RiskGuard(limits, switch)
+    history = PriceHistory(maxlen=30)
+    rule = Crossover(symbols, fast=10, slow=30, allocation=0.02)
+    pending, marks, basket = [], {}, {}
+    venue = PaperVenue(marks.__getitem__, initial, slippage_bps=10, fee_bps=10)
+    previous = None
+    for index, (day, observed, values) in enumerate(records):
+        if (previous and day != previous + timedelta(days=1)) or set(values) != set(symbols):
+            raise ValueError("Missing close or unexpected symbol")
+        if any(type(v) is not float or not 0 < v < 1e15 for v in values.values()):
+            raise ValueError("Invalid stored mark")
+        now = datetime.fromisoformat(observed)
+        if now.tzinfo != timezone.utc or now.date() != day + timedelta(days=1):
+            raise ValueError("Decision outside its window")
+        fills, rejected = [], []
+        marks.update(values)
+        for s in symbols:
+            history.record(s, marks[s])
+        if index < 29:
+            previous = day
+            continue
+        if index == 30:
+            basket = {s: initial / len(symbols) / marks[s] / 1.001**2 for s in symbols}
+        for intent in pending:
+            symbol = intent.symbol
+            positions = venue.positions()
+            held = positions[symbol].quantity if symbol in positions else 0
+            try:
+                risk.check(replace(intent, reference_price=marks[symbol]), len(positions), held, now)
+            except RiskRejection:
+                rejected.append(symbol)
+                continue
+            before = venue.realised_pnl
+            fill = venue.market_order(symbol, intent.side, intent.quantity)
+            risk.record_fill(fill.quantity * fill.price, venue.realised_pnl - before)
+            fills.append(dict(symbol=symbol, side=fill.side, quantity=fill.quantity,
+                              price=fill.price, fee=fill.fee, decisionDay=str(previous)))
+        context = Context(now, marks.copy(), venue.positions(), venue.cash(), "paper", history)
+        pending = [] if switch.engaged else rule.decide(context)
+        passive = sum(q * marks[s] for s, q in basket.items()) if basket else initial
+        yield dict(day=str(day), savedUTC=observed, mode="paper", fills=fills, rejected=rejected,
+                   pending=[[o.symbol, o.side, o.quantity] for o in pending],
+                   holdings={k:v.quantity for k,v in venue.positions().items()},
+                   equity=venue.equity(), cash=venue.cash(), cashBenchmark=initial,
+                   basket=passive, smallBasket=initial*.92 + passive*.08,
+                   halted=switch.engaged)
+        previous = day
+
+
+def advance_trial(root: Path, doc, now: datetime, *, initialize=False):
+    """Trusted clock supplied by CLI. Exactly one receipt per completed UTC day."""
+    import sqlite3
+    import hashlib
+    from contextlib import closing
+    from datetime import date, timedelta
+    from .risk import KillSwitch
+
+    if now.tzinfo != timezone.utc:
+        raise ValueError("UTC clock required")
+    marks, window = _daily_closes(doc, now.date())
+    cutoff = window[-1]
+    switch = KillSwitch(root/"HALT")
+    if switch.engaged:
+        raise ValueError("Paper trial halted")
+    path = root/"trial.sqlite"
+    if path.is_symlink() or initialize == path.exists():
+        raise ValueError("Initialize exactly once, then resume the same ledger")
+    if initialize:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.touch(mode=0o600, exist_ok=False)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if initialize:
+            db.execute("CREATE TABLE checkpoint(id INTEGER PRIMARY KEY CHECK(id=1), digest TEXT)")
+            db.execute("CREATE TABLE warmup(day TEXT PRIMARY KEY, prices TEXT NOT NULL)")
+            db.execute("CREATE TABLE days(day TEXT PRIMARY KEY, saved TEXT, prices TEXT, receipt TEXT)")
+            db.executemany("INSERT INTO warmup VALUES(?,?)",
+                           [(str(d), _compact(marks[d])) for d in window[:-1]])
+        warm = list(db.execute("SELECT day, prices FROM warmup ORDER BY day"))
+        old = list(db.execute("SELECT day, saved, prices, receipt FROM days ORDER BY day"))
+        if len(warm) != 29 or (not old and not initialize):
+            raise ValueError("Incomplete trial")
+        def seal(rows):
+            return hashlib.sha256(_compact([warm, rows]).encode("utf-8")).hexdigest()
+
+        if not initialize and db.execute("SELECT digest FROM checkpoint").fetchall() != [(seal(old),)]:
+            raise ValueError("Trial ledger incomplete or modified")
+        records = []
+        for day, prices in warm:
+            d = date.fromisoformat(day)
+            stamp = datetime.combine(d + timedelta(days=1), datetime.min.time(), timezone.utc)
+            records.append((d, stamp.isoformat(), json.loads(prices, object_pairs_hook=_unique_trial_fields)))
+        records.extend((date.fromisoformat(d), stamp, json.loads(p, object_pairs_hook=_unique_trial_fields)) for d,stamp,p,_ in old)
+        for d, stamp, prices in records:
+            if d in marks and any(prices.get(s) != v for s,v in marks[d].items()):
+                raise ValueError("Previously recorded price changed")
+        if old and (records[-1][0] > cutoff or datetime.fromisoformat(old[-1][1]) > now):
+            raise ValueError("Clock rollback")
+        repeat = bool(old and records[-1][0] == cutoff)
+        if not repeat:
+            records.append((cutoff, now.isoformat(), marks[cutoff]))
+        rows = list(_trial_rows(records, switch))
+        if any(_compact(row) != stored[3] for row, stored in zip(rows, old)):
+            raise ValueError("Prior paper decision failed replay")
+        if not repeat:
+            entry = (str(cutoff), now.isoformat(), _compact(marks[cutoff]), _compact(rows[-1]))
+            db.execute("INSERT INTO days VALUES(?,?,?,?)", entry)
+            db.execute("INSERT OR REPLACE INTO checkpoint VALUES(1,?)", (seal(old + [entry]),))
+        return rows[-1]

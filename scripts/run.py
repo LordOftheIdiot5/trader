@@ -24,6 +24,31 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+def paper_trial(argv):
+    """Offline daily close input only. Do not enter the general venue runner."""
+    import sqlite3
+    from trader.benchmark import advance_trial, _unique_trial_fields
+
+    parser = argparse.ArgumentParser(prog="run.py paper-trial", allow_abbrev=False)
+    parser.add_argument("snapshot", type=Path)
+    parser.add_argument("--initialize", action="store_true")
+    args = parser.parse_args(argv)
+
+    root = Path(__file__).resolve().parent.parent / "var" / "forward-paper"
+    try:
+        data = json.loads(args.snapshot.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_trial_fields)
+        receipt = advance_trial(root, data, datetime.now(timezone.utc), initialize=args.initialize)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        print(f"Paper trial stopped: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(receipt, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["paper-trial"]:
+    raise SystemExit(paper_trial(sys.argv[2:]))
+
+
 from dotenv import load_dotenv
 
 from trader import config as config_module

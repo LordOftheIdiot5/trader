@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 
 # Fields that move on every tick regardless of whether anything happened.
 VOLATILE_FIELDS = ("generated_at",)
@@ -30,3 +34,135 @@ def material_fingerprint(snapshot: dict) -> str:
     return hashlib.sha256(
         json.dumps(material, sort_keys=True, default=str).encode()
     ).hexdigest()
+
+
+def _utc(value):
+    """Parse offset-aware journal timestamps, never assume the machine's zone."""
+    try:
+        if isinstance(value, str) and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value
+        ):
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if isinstance(value, datetime) and value.utcoffset() is not None:
+            return value.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def _freshness(value, now):
+    stamp = _utc(value)
+    if stamp is None:
+        return "missing" if value is None else "invalid"
+    if stamp > now:
+        return "future"
+    # Same interval as the publisher's hourly heartbeat in scripts/run.py.
+    return "fresh" if now - stamp <= timedelta(hours=1) else "stale"
+
+
+def _risk_day(value, now):
+    if value is None:
+        return "missing"
+    if not isinstance(value, str):
+        return "invalid"
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        return "invalid"
+    if day.isoformat() != value:
+        return "invalid"
+    if day > now.date():
+        return "future"
+    return "current" if day == now.date() else "stale"
+
+
+def _paper_fill(row, order_counts):
+    """Check a reported paper fill, without claiming a full ledger reconciliation."""
+    order = row.get("order_id")
+    symbol = row.get("symbol")
+    if (row.get("venue") != "paper" or not isinstance(order, str)
+            or not re.fullmatch(r"paper-[1-9][0-9]*", order) or order_counts[order] != 1
+            or not isinstance(symbol, str) or not symbol.strip()
+            or row.get("side") not in ("buy", "sell")):
+        return False
+    for field in ("price", "quantity", "fee"):
+        value = row.get(field)
+        try:
+            if type(value) not in (float, int) or not math.isfinite(value):
+                return False
+        except OverflowError:
+            return False
+        if value < 0 or (field != "fee" and value == 0):
+            return False
+    return True
+
+
+def _journal_outcome(row, order_counts):
+    """Emit only fixed labels. Neither a risk approval nor a summary is a fill."""
+    kind = row.get("kind")
+    if kind == "fill":
+        return ("fill" if _paper_fill(row, order_counts) else "unverified_fill"), False
+    if kind == "rejected":
+        return "rejected", False
+    message = row.get("message")
+    if kind != "note" or not isinstance(message, str):
+        return "other", False
+    if message.startswith("desk did not reach a decision: every analyst seat failed"):
+        return "analyst_failure", False
+    if message.startswith(("desk did not reach a decision:", "desk unavailable:")):
+        return "desk_error", False
+    if message == "desk: No analyst had a view this run.":
+        return "no_views", False
+    match = re.fullmatch(
+        r"desk: (analysts_partial \[[^\]\r\n]+\] )?"
+        r"(no_views|chair_no_trade|risk_approved|risk_veto)", message
+    )
+    if match:
+        return match[2], bool(match[1])
+    return ("desk_summary" if message.startswith("desk: ") else "other"), False
+
+
+def paper_diagnostics(snapshot, *, as_of, heartbeat_at=None):
+    """Summarize saved evidence without reading the network or changing state.
+
+    Pass a separately observed runner heartbeat, never the page build time.
+    Counts describe the last 50 valid entries in the snapshot, even if stale.
+    """
+    now = _utc(as_of)
+    if now is None:
+        raise ValueError("An offset-aware as_of timestamp is required")
+    state = snapshot if isinstance(snapshot, dict) else {}
+    generated = state.get("generated_at")
+    cutoff = _utc(generated)
+    heartbeat = _freshness(heartbeat_at, now)
+    risk = state.get("risk")
+    recent = state.get("recent")
+    observations = []
+    if isinstance(recent, list) and cutoff is not None and cutoff <= now:
+        for row in recent:
+            if not isinstance(row, dict):
+                continue
+            at = _utc(row.get("at"))
+            if at is not None and at <= cutoff:
+                observations.append((at, row))
+    observations.sort(key=lambda item: item[0])
+    counts = Counter()
+    last = "unknown"
+    partial = 0
+    order_counts = Counter(row["order_id"] for _, row in observations
+                           if row.get("kind") == "fill" and isinstance(row.get("order_id"), str))
+    for _, row in observations[-50:]:
+        last, degraded = _journal_outcome(row, order_counts)
+        counts[last] += 1
+        partial += int(degraded)
+    return {
+        "snapshot": _freshness(generated, now),
+        "heartbeat": heartbeat,
+        "runner": "heartbeat_observed" if heartbeat == "fresh" else "unknown",
+        "risk_day": _risk_day(risk.get("day"), now) if isinstance(risk, dict)
+                    else ("missing" if risk is None else "invalid"),
+        "counts": dict(counts),
+        "last_outcome": last,
+        "partial_rounds": partial,
+    }

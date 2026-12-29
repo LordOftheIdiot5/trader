@@ -161,3 +161,76 @@ def test_limit_and_chronology_respect_snapshot_time():
     result = paper_diagnostics(snapshot(generated_at="2026-12-29T00:39:45Z", recent=rows), as_of=NOW)
     assert result["counts"] == {"fill": 1, "rejected": 49}
     assert result["last_outcome"] == "fill"
+
+
+def _review(book="stocks", **changes):
+    return dict(dict(book=book, currency="USD" if book == "crypto" else "NOK",
+                     approved_for_public=True, mode="paper", session="2026-12-28",
+                     observed_at="2026-12-29T00:10:00Z", expires_at="2026-12-30T00:10:00Z",
+                     sessions=30, pending=2, fills=0, net_return_pct=0.0,
+                     basket_return_pct=1.25, cost_pct=0, max_drawdown_pct=0), **changes)
+
+
+def test_review_books_use_independent_counts_and_windows():
+    from trader.state import paper_comparison
+
+    stocks = _review()
+    crypto = _review("crypto", pending=0, fills=12, net_return_pct=-2.5,
+                     cost_pct=.45, max_drawdown_pct=4.5)
+    summary = paper_comparison({"stocks": stocks, "crypto": crypto}, as_of=NOW)
+    assert summary["stocks"]["status"] == summary["crypto"]["status"] == "reviewed"
+    assert summary["stocks"]["fills"] == 0 and summary["stocks"]["pending"] == 2
+    assert summary["crypto"]["fills"] == 12 and summary["crypto"]["pending"] == 0
+    assert summary["crypto"]["net_return_pct"] == -2.5
+    assert summary["stocks"]["basket_return_pct"] == 1.25
+    assert summary["crypto"]["cost_pct"] == .45
+    assert summary["crypto"]["max_drawdown_pct"] == 4.5
+    assert "approved_for_public" not in summary["stocks"]
+    assert stocks == _review()
+
+
+def test_review_suppresses_unavailable_or_premature_returns():
+    from trader.state import paper_comparison
+
+    empty = paper_comparison({}, as_of=NOW)
+    assert empty == {"stocks": {"status": "missing"}, "crypto": {"status": "missing"}}
+    summary = paper_comparison({"stocks": _review(sessions=29, net_return_pct=None),
+                                "crypto": _review("crypto", expires_at=NOW)}, as_of=NOW)
+    assert summary["stocks"]["status"] == "insufficient"
+    assert summary["stocks"]["sessions"] == 29
+    assert "net_return_pct" not in summary["stocks"] and "cost_pct" not in summary["stocks"]
+    assert summary["crypto"] == {"status": "stale", "session": "2026-12-28"}
+
+
+def test_review_rejects_private_data_mixed_books_and_invalid_values():
+    import pytest
+    from trader.state import paper_comparison
+
+    for bad in [snapshot(), _review("crypto"), _review(currency="USD"), _review(mode="live"),
+                _review(approved_for_public=1), _review(approved_for_public=False),
+                _review(account="hidden"), _review(fills=[_fill()]), _review(pending=True),
+                _review(sessions=-1), _review(session="2026-12-27"), _review(session="unknown"),
+                _review(observed_at="2026-12-29T01:00:00Z"), _review(expires_at="2099-01-01T00:00:00Z"),
+                _review(cost_pct=-1), _review(max_drawdown_pct=101), _review(net_return_pct=True),
+                _review(net_return_pct=float("nan")), _review(basket_return_pct=float("inf"))]:
+        summary = paper_comparison({"stocks": bad}, as_of=NOW)
+        assert summary["stocks"] == {"status": "unverified"}
+    assert paper_comparison({"crypto": _review("crypto", session="2026-12-29")},
+                            as_of=NOW)["crypto"]["status"] == "unverified"
+    with pytest.raises(ValueError):
+        paper_comparison({}, as_of="missing")
+
+
+def test_site_ships_only_missing_review_states_and_isolated_synthetic_prices():
+    import json
+    from pathlib import Path
+    from trader.state import paper_comparison
+
+    html = (Path(__file__).resolve().parents[1] / "site/index.html").read_text(encoding="utf8")
+    reviews = html.split('<script id="reviews" type="application/json">')[1].split("</script>")[0]
+    assert json.loads(reviews) == paper_comparison({}, as_of=NOW)
+    for text in ("Oslo stocks", "Crypto", "No public report", "Synthetic simulation",
+                 "Runner status unknown", "30 forward sessions", "connect-src 'none'"):
+        assert text in html
+    for key in ("account_id", '"positions"', "holdings", "equity", "private_key", "state.json"):
+        assert key not in html

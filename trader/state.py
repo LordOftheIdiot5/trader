@@ -166,3 +166,67 @@ def paper_diagnostics(snapshot, *, as_of, heartbeat_at=None):
         "last_outcome": last,
         "partial_rounds": partial,
     }
+
+
+# A display threshold for forward observations, separate from indicator warm-up.
+# It is not a claim of statistical significance.
+_MIN_PAPER_SESSIONS = 30
+_PAPER_BOOKS = {"stocks": "NOK", "crypto": "USD"}
+_COUNTS = ("sessions", "pending", "fills")
+_METRICS = ("net_return_pct", "basket_return_pct", "cost_pct", "max_drawdown_pct")
+
+
+def _paper_review(book, row, now):
+    """Only accept reviewed summaries. Never attempt to redact a ledger."""
+    if row is None:
+        return {"status": "missing"}
+    fields = {"book", "currency", "mode", "approved_for_public", "session",
+              "observed_at", "expires_at", *_COUNTS, *_METRICS}
+    if (type(row) is not dict or set(row) != fields
+            or row["approved_for_public"] is not True or row["mode"] != "paper"
+            or row["book"] != book or row["currency"] != _PAPER_BOOKS[book]):
+        return {"status": "unverified"}
+    observed, expires = (_utc(row[k]) for k in ("observed_at", "expires_at"))
+    # A reviewer supplies expiry for the next expected update, including
+    # exchange closures. A long-dated approval cannot imply permanent freshness.
+    max_age = timedelta(days=7 if book == "stocks" else 2)
+    if (observed is None or expires is None or not observed <= now
+            or not timedelta(0) < expires - observed <= max_age
+            or _risk_day(row["session"], observed) not in ("current", "stale")):
+        return {"status": "unverified"}
+    session = date.fromisoformat(row["session"])
+    age = (observed.date() - session).days
+    if ((book == "stocks" and (session.weekday() > 4 or age > 7))
+            or (book == "crypto" and age != 1)):
+        return {"status": "unverified"}
+    if now >= expires or now.date() - session > max_age:
+        return {"status": "stale", "session": row["session"]}
+    if any(type(row[k]) is not int or not 0 <= row[k] <= 1_000_000 for k in _COUNTS):
+        return {"status": "unverified"}
+    result = {"book": book, "currency": _PAPER_BOOKS[book],
+              "session": row["session"], "observed_at": observed.isoformat(),
+              "expires_at": expires.isoformat(), **{k: row[k] for k in _COUNTS}}
+    if row["sessions"] < _MIN_PAPER_SESSIONS:
+        return {"status": "insufficient", **result}
+    for key in _METRICS:
+        floor = -100 if key.endswith("return_pct") else 0
+        ceiling = 100 if key == "max_drawdown_pct" else 1_000_000
+        if type(row[key]) not in (int, float) or not floor <= row[key] <= ceiling:
+            return {"status": "unverified"}
+    return {"status": "reviewed", **result, **{k: row[k] for k in _METRICS}}
+
+
+def paper_comparison(reviews, *, as_of):
+    """Project separately authorized, aggregate-only book reports for offline review.
+
+    Percentages are in percentage points of each book's own starting value.
+    Drawdown is the positive magnitude from peak. Cash earns zero. Each input
+    covers a complete forward window after warm-up, with pending at the cutoff
+    and fills cumulative. No connection to the runner or publisher.
+    """
+    now = _utc(as_of)
+    if now is None:
+        raise ValueError("An offset-aware as_of timestamp is required")
+    if type(reviews) is not dict or not reviews.keys() <= _PAPER_BOOKS.keys():
+        return {book: {"status": "unverified"} for book in _PAPER_BOOKS}
+    return {book: _paper_review(book, reviews.get(book), now) for book in _PAPER_BOOKS}

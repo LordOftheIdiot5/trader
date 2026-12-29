@@ -472,3 +472,280 @@ def test_trial_standalone_dispatch_without_venue_packages(tmp_path):
                             capture_output=True, text=True, cwd=tmp_path, timeout=15)
     assert result.returncode == 1
     assert "Paper trial stopped" in result.stderr and "Traceback" not in result.stderr
+
+# In-memory SQL and fake fetch only. No service binding, credentials or deployment.
+class _PrivateD1:
+    def __init__(self, local):
+        import sqlite3
+        from trader.benchmark import TRIAL_IMPORT, TRIAL_SCHEMA, export_paper_seed
+
+        self.db = sqlite3.connect(":memory:", isolation_level=None)
+        self.db.execute(TRIAL_SCHEMA)
+        self.db.execute(TRIAL_IMPORT, export_paper_seed(local / "trial.sqlite"))
+        self.before_write = None
+        self.lose_response = False
+
+    def prepare(self, sql):
+        parent = self
+
+        class Statement:
+            def bind(self, *values):
+                self.values = values
+                return self
+
+            async def first(self, column):
+                assert column == "envelope"
+                result = parent.db.execute(sql).fetchone()
+                return result[0] if result else None
+
+            async def run(self):
+                from types import SimpleNamespace
+                if parent.before_write:
+                    parent.before_write(self.values)
+                cursor = parent.db.execute(sql, self.values)
+                if parent.lose_response:
+                    raise OSError("response lost")
+                return SimpleNamespace(meta=SimpleNamespace(changes=cursor.rowcount))
+
+        return Statement()
+
+    def unpause(self):
+        self.db.execute("UPDATE paper_trial SET paused=0")
+
+    def state(self):
+        return self.db.execute("SELECT seed,ledger,paused FROM paper_trial").fetchone()
+
+    def receipt(self):
+        return json.loads(json.loads(self.state()[1])[2][-1][-1])
+
+
+@pytest.fixture
+def cloud_trial(tmp_path):
+    _advance(tmp_path, init=True)
+    trial = _PrivateD1(tmp_path)
+    try:
+        yield trial
+    finally:
+        trial.db.close()
+
+
+def _local_feed(doc, status=200, redirected=False):
+    async def fetch(url, **kwargs):
+        assert url == "https://crypto.nordl.dev/api/daily-prices"
+        assert kwargs == {"redirect": "error"}
+
+        class Response:
+            async def text(self):
+                return doc if isinstance(doc, str) else json.dumps(doc)
+
+        response = Response()
+        response.status = status
+        response.redirected = redirected
+        return response
+    return fetch
+
+
+def _cloud(trial, n=31, *, source=None):
+    import asyncio
+    from trader.benchmark import advance_cloud_trial
+
+    doc, now = _snapshot(n)
+    return asyncio.run(advance_cloud_trial(trial, now, source or _local_feed(doc)))
+
+
+def test_private_seed_is_paused_and_replays_all_local_receipts(cloud_trial, tmp_path):
+    trial = cloud_trial
+    original = trial.state()
+    assert trial.receipt() == _advance(tmp_path)
+    assert original[2] == 1
+    with pytest.raises(ValueError, match="paused"):
+        _cloud(trial)
+    trial.unpause()
+    assert _cloud(trial, 30) == "duplicate"
+    assert trial.state()[:2] == original[:2]
+    for n in range(31, 37):
+        assert _cloud(trial, n) == "recorded"
+        assert trial.receipt() == _advance(tmp_path, n)
+        snapshot = trial.state()
+        assert _cloud(trial, n) == "duplicate"
+        assert trial.state() == snapshot
+
+
+@pytest.mark.parametrize("bad", ["missing", "damaged", "seed", "gap", "stale", "revised",
+                                 "redirect", "http", "duplicate", "pause-race"])
+def test_cloud_stops_without_advancing(cloud_trial, bad):
+    trial = cloud_trial
+    trial.unpause()
+    doc, now = _snapshot(31)
+    if bad == "missing":
+        trial.db.execute("DELETE FROM paper_trial")
+    if bad == "damaged":
+        trial.db.execute("UPDATE paper_trial SET ledger='{}'")
+    if bad == "seed":
+        trial.db.execute("UPDATE paper_trial SET seed='wrong'")
+    if bad == "revised":
+        doc["assets"]["solana"]["days"][1]["close"] += 1
+    if bad == "pause-race":
+        trial.before_write = lambda _: trial.db.execute("UPDATE paper_trial SET paused=1")
+    if bad == "duplicate":
+        doc = '{"assets": {}, "assets": {}}'
+    before = trial.state()
+    source = _local_feed(doc, 403 if bad == "http" else 200, bad == "redirect")
+    with pytest.raises(ValueError):
+        if bad == "gap":
+            _cloud(trial, 32)
+        elif bad == "stale":
+            _cloud(trial, 32, source=_local_feed(_snapshot(31)[0]))
+        else:
+            _cloud(trial, source=source)
+    if bad == "pause-race":
+        assert trial.state() == (*before[:2], 1)
+    else:
+        assert trial.state() == before
+
+
+def test_cloud_lost_acknowledgement_and_concurrent_commit(cloud_trial):
+    trial = cloud_trial
+    trial.unpause()
+    trial.lose_response = True
+    with pytest.raises(OSError):
+        _cloud(trial)
+    trial.lose_response = False
+    committed = trial.state()
+    assert _cloud(trial) == "duplicate"
+    assert trial.state() == committed
+    assert len(trial.receipt()["fills"]) == 1
+    trial.before_write = lambda args: trial.db.execute(
+        "UPDATE paper_trial SET ledger=? WHERE id=1", args[:1])
+    assert _cloud(trial, 32) == "duplicate"
+    assert len(json.loads(trial.state()[1])[2]) == 3
+
+
+def test_cloud_refuses_conflicting_winner(cloud_trial):
+    trial = cloud_trial
+    trial.unpause()
+    before = trial.state()
+    _cloud(trial)
+    winner = trial.state()
+    trial.db.execute("UPDATE paper_trial SET ledger=?", (before[1],))
+    trial.before_write = lambda args: trial.db.execute(
+        "UPDATE paper_trial SET ledger=?", (winner[1],))
+    doc, _ = _snapshot(31)
+    btc = doc["assets"]["bitcoin"]
+    btc["days"][-1]["close"] = btc["latest"]["close"] = 101
+    with pytest.raises(ValueError, match="Conflicting"):
+        _cloud(trial, source=_local_feed(doc))
+    assert trial.state() == winner
+
+
+def test_cloud_obeys_notional_limit(cloud_trial):
+    trial = cloud_trial
+    trial.unpause()
+    doc, _ = _snapshot(31)
+    eth = doc["assets"]["ethereum"]
+    eth["days"][-1]["close"] = eth["latest"]["close"] = 1500
+    assert _cloud(trial, source=_local_feed(doc)) == "recorded"
+    assert trial.receipt()["rejected"] == ["ETH/USD"]
+    assert not trial.receipt()["fills"]
+
+
+def test_cloud_seed_export_refuses_local_pause_or_corruption(tmp_path):
+    from trader.benchmark import export_paper_seed
+    import sqlite3
+    from contextlib import closing
+
+    path = tmp_path / "trial.sqlite"
+    with pytest.raises(ValueError):
+        export_paper_seed(path)
+    assert not path.exists()
+    _advance(tmp_path, init=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE days SET receipt='{}'")
+    with pytest.raises(ValueError, match="checkpoint"):
+        export_paper_seed(path)
+    (tmp_path / "HALT").touch()
+    with pytest.raises(ValueError, match="unpaused"):
+        export_paper_seed(path)
+
+
+def test_stock_hook_is_independent_and_only_uses_service(cloud_trial, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from trader.benchmark import scheduled_paper
+    from trader.strategies import crossover
+    stock_calls = []
+    doc, now = _snapshot(31)
+
+    async def stock(db, clock, fetch):
+        stock_calls.append((db, clock, fetch))
+        return "recorded"
+
+    monkeypatch.setattr(crossover, "advance_stock_trial", stock, raising=False)
+    env = SimpleNamespace(TRIAL_DB=cloud_trial, STOCK_DB=object(), STOCK_ENABLED="1",
+                          STOCK_SOURCE=SimpleNamespace(fetch=object()))
+    with pytest.raises(RuntimeError, match="review: crypto$"):
+        asyncio.run(scheduled_paper(env, now, _local_feed(doc)))
+    assert stock_calls == [(env.STOCK_DB, now, env.STOCK_SOURCE.fetch)]
+    del env.STOCK_SOURCE
+    cloud_trial.unpause()
+    with pytest.raises(RuntimeError, match="review: stocks$"):
+        asyncio.run(scheduled_paper(env, now, _local_feed(doc)))
+    assert len(stock_calls) == 1 and len(cloud_trial.receipt()["fills"]) == 1
+    env.STOCK_ENABLED = "0"
+    asyncio.run(scheduled_paper(env, now, _local_feed(doc)))
+    assert len(stock_calls) == 1
+
+
+def test_private_packaging_is_isolated_and_importable(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    package = tmp_path / "worker"
+    command = [sys.executable, "-B", "-S", str(repo/"scripts/run.py"), "paper-worker", str(package)]
+    subprocess.run(command, check=True, cwd=tmp_path, timeout=15)
+    assert {p.relative_to(package).as_posix() for p in package.rglob("*") if p.is_file()} == {
+        "worker.py", "trader/__init__.py", "trader/benchmark.py", "trader/strategy.py",
+        "trader/risk.py", "trader/adapters/__init__.py", "trader/adapters/base.py",
+        "trader/adapters/paper.py", "trader/strategies/__init__.py", "trader/strategies/crossover.py",
+    }
+    smoke = """
+import asyncio, sys, types
+sys.modules["workers"] = types.SimpleNamespace(WorkerEntrypoint=object, fetch=object())
+import worker
+from trader.adapters.paper import PaperVenue
+from trader.strategies.crossover import Crossover
+assert not hasattr(worker.Default, "fetch")
+assert not {"ccxt", "dotenv", "trader.venues", "trader.config", "sqlite3"} & set(sys.modules)
+calls = []
+async def schedule(env, now, fetch):
+    calls.append((env, now, fetch))
+worker.scheduled_paper = schedule
+obj = worker.Default()
+obj.env = object()
+asyncio.run(obj.scheduled(None))
+assert calls[0][0] is obj.env and calls[0][2] is worker.fetch
+"""
+    subprocess.run([sys.executable, "-B", "-S", "-c", smoke], check=True, cwd=package, timeout=15)
+    assert subprocess.run(command, cwd=tmp_path, timeout=15, capture_output=True).returncode != 0
+
+
+def test_cloud_loss_stop_is_saved_with_the_receipt(cloud_trial):
+    trial = cloud_trial
+    trial.unpause()
+    for n in range(31, 43):
+        doc, _ = _snapshot(n)
+        eth = doc["assets"]["ethereum"]
+        eth["days"][30]["close"] = 500
+        for row in eth["days"][31:]:
+            row["close"] = 1
+        eth["latest"] = eth["days"][-1].copy()
+        if _cloud(trial, n, source=_local_feed(doc)) == "halted":
+            assert trial.state()[2] == 1
+            assert trial.receipt()["halted"] and not trial.receipt()["pending"]
+            assert trial.receipt()["equity"] < 95000
+            with pytest.raises(ValueError, match="paused"):
+                _cloud(trial, n)
+            return
+    pytest.fail("Realized paper loss did not stop the trial")

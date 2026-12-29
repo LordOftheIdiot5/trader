@@ -19,13 +19,13 @@
       <path fill="var(--panel)" d="M21 21l10-8-8 10z"/>
     </svg><span>NORDL<small>TRADER</small></span>
   </a>
-  <a href="#lab">Paper lab</a><a href="#method">Method</a>
+  <a href="#lab">Paper lab</a><a href="#trials">Paper trials</a><a href="#method">Method</a>
   <button id="theme" aria-label="Switch color theme">Light mode</button>
 </nav></header>
 <main id="lab">
   <div class="intro">
     <div><div class="tag">Synthetic simulation</div><h1>Paper lab</h1>
-    <p>How much of a gain survives costs? Compare one fixed strategy with a passive basket and cash.</p></div>
+    <p>How much of a gain survives costs? Compare one fixed strategy with a passive basket and cash.</p><a class="trial-link" href="#trials">Check stock and crypto trial reports &darr;</a></div>
     <fieldset><legend>Trading costs</legend>
       <div class="switch" id="costs"><button aria-pressed="false">Low</button><button aria-pressed="true">Base</button><button aria-pressed="false">Stress</button></div>
     </fieldset>
@@ -57,6 +57,30 @@
     </aside>
   </div>
   <div class="notice"><strong>Short sample</strong> These invented prices illustrate risk and costs. They provide no evidence of future performance.</div>
+  <section id="trials" aria-labelledby="trial-title">
+    <div class="heading"><h2 id="trial-title">Paper trials</h2><span class="tag">Separate from the synthetic replay</span></div>
+    <p class="intro-note">The trials use separate markets and currencies. This page runs offline and can show only separately reviewed summaries.</p>
+    <div class="books">
+      <article aria-labelledby="stocks-title">
+        <div class="heading"><h3 id="stocks-title">Oslo stocks</h3><span class="unit">NOK</span></div>
+        <p>Five listings · Last eligible trade from the previous Oslo session. The official closing price may differ.</p>
+        <div id="stocks-review" class="report"><strong>No public report</strong><p>Session date and results unavailable.</p></div>
+      </article>
+      <article aria-labelledby="crypto-title">
+        <div class="heading"><h3 id="crypto-title">Crypto</h3><span class="unit">USD</span></div>
+        <p>Four assets · Daily close in UTC, including weekends. Compare each day with the same four assets held passively.</p>
+        <div id="crypto-review" class="report"><strong>No public report</strong><p>Session date and results unavailable.</p></div>
+      </article>
+    </div>
+    <details>
+      <summary>What counts as a paper result?</summary>
+      <div class="method">
+        <div><h3>From signal to fill</h3><p>A pending instruction waits for a later eligible price. Only simulated executions count as fills. A missing report tells us nothing about activity.</p></div>
+        <div><h3>Equal starting value</h3><p>Each strategy competes against an equal-weight basket in its own market and cash earning 0%. Costs reduce net return. Drawdown measures the largest fall from a peak.</p></div>
+        <div><h3>Minimum sample</h3><p>Results require a current review covering at least 30 forward sessions after warm-up. This threshold alone cannot establish a trading advantage.</p></div>
+      </div>
+    </details>
+  </section>
   <section id="method">
     <h2>How this experiment works</h2>
     <div class="method">
@@ -70,6 +94,82 @@
   </section>
 </main>
 <footer><span>Nordl Trader · Offline research</span><span>Runner status unknown · No live connection or orders</span></footer>
+<script id="reviews" type="application/json">{"stocks":{"status":"missing"},"crypto":{"status":"missing"}}</script>
+<script>
+"use strict";
+(() => {
+  const books = ["stocks", "crypto"];
+  const exact = (obj, keys) => obj && typeof obj === "object" && !Array.isArray(obj) &&
+    Object.keys(obj).length === keys.length && keys.every(k => Object.hasOwn(obj, k));
+  let reviews;
+  try { reviews = JSON.parse(document.getElementById("reviews").textContent); }
+  catch { return; }
+  if (!exact(reviews, books)) return;
+  const base = ["status", "book", "currency", "session", "observed_at", "expires_at", "sessions", "pending", "fills"];
+  const full = [...base, "net_return_pct", "basket_return_pct", "cost_pct", "max_drawdown_pct"];
+  const utc = stamp => {
+    if (typeof stamp !== "string" ||
+        !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?\+00:00$/.test(stamp)) return NaN;
+    const time = Date.parse(stamp);
+    return Number.isFinite(time) && new Date(time).toISOString().slice(0,10) === stamp.slice(0,10) ? time : NaN;
+  };
+  const dayMs = 86400000;
+  const format = n => n.toFixed(2) + "%";
+  function show(book, report) {
+    const now = Date.now();
+    const target = document.getElementById(book + "-review");
+    const state = (title, note) => {
+      const label = document.createElement("strong"), text = document.createElement("p");
+      label.textContent = title;
+      text.textContent = note;
+      target.replaceChildren(label, text);
+    };
+    if (!report || report.status === "missing") return;
+    const unavailable = () => state("Review unavailable", "No verified comparison for this market.");
+    const date = report.session;
+    if (typeof date !== "string" || !/^\d{4}-\d\d-\d\d$/.test(date) ||
+        !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0,10) !== date ||
+        Date.parse(date) > now) return unavailable();
+    const stale = () => state("Review expired", "Last session " + date + ". Results withheld until the next review.");
+    if (report.status === "stale" && exact(report, ["status", "session"])) return stale();
+    if (!exact(report, report.status === "reviewed" ? full : base) || report.book !== book ||
+        report.currency !== (book === "stocks" ? "NOK" : "USD")) return unavailable();
+    const observed = utc(report.observed_at), expires = utc(report.expires_at);
+    const age = Math.floor(observed / dayMs) - Date.parse(date) / dayMs;
+    if (book === "crypto" ? age !== 1 : new Date(date).getUTCDay() % 6 === 0 || age > 7) return unavailable();
+    const limit = (book === "stocks" ? 7 : 2) * dayMs;
+    if (!(Date.parse(date) <= observed && observed <= now && observed < expires && expires - observed <= limit)) {
+      return unavailable();
+    }
+    if (expires <= now || Math.floor(now/dayMs) - Date.parse(date)/dayMs > limit/dayMs) return stale();
+    const nextCheck = Math.min(expires, Date.parse(date) + limit + dayMs);
+    setTimeout(() => show(book, report), nextCheck - now);
+    const {sessions, pending, fills, net_return_pct:net, basket_return_pct:basket,
+           cost_pct:cost, max_drawdown_pct:loss} = report;
+    if (![sessions,pending,fills].every(n => Number.isSafeInteger(n) && n >= 0 && n <= 1000000)) return unavailable();
+    const short = sessions < 30;
+    if (report.status !== (short ? "insufficient" : "reviewed")) return unavailable();
+    if (!short && (![net,basket,cost,loss].every(Number.isFinite) ||
+        net < -100 || basket < -100 || cost < 0 || loss < 0 || loss > 100 ||
+        Math.max(net,basket,cost) > 1000000)) return unavailable();
+    state(short ? "Building a sample" : "Reviewed through " + date,
+      (short ? date + " · " : "") + sessions + (short ? " of 30" : "") + " sessions · " +
+      pending + " pending · " + fills + " fills");
+    if (short) return;
+    const grid = document.createElement("dl");
+    for (const [label, value] of [["Net return", net], ["Basket", basket], ["Cash", 0],
+                                  ["Costs included", cost], ["Maximum drawdown", loss]]) {
+      const line = document.createElement("div"), name = document.createElement("dt"), figure = document.createElement("dd");
+      name.textContent = label;
+      figure.textContent = format(value);
+      line.append(name, figure);
+      grid.append(line);
+    }
+    target.append(grid);
+  }
+  for (const book of books) show(book, reviews[book]);
+})();
+</script>
 <script id="experiment" type="application/json">{"marks":[[100,100],[102,98],[101,102],[105,100],[104,103],[109,102],[111,105],[107,107],[105,102],[109,99],[102,96],[100,92],[96,94],[95,90],[98,92],[96,97],[100,102],[101,107],[98,104],[105,109],[107,112],[110,109],[108,114],[113,112],[107,109],[109,110],[111,107],[109,106]],"units":[[65,25],[32,50],[23,57],[42,37]],"profiles":{"Base":{"strategy":[9986,10065.5,10100,10309.5,10319,10618.5,10823,10603.191,10288.691,10266.191,9891.691,9627.191,9598.691,9366.191,9559.402,9797.902,10174.402,10481.902,10241.402,10686.902,10903.402,10794.497,10894.997,11030.497,10666.997,10787.497,10759.997,10638.497],"equal_weight":[9985.022466,9985.022466,10134.797803,10234.648028,10334.498253,10534.198702,10783.824264,10683.974039,10334.498253,10384.423365,9885.172242,9585.621568,9485.771343,9236.145781,9485.771343,9635.54668,10084.872691,10384.423365,10084.872691,10683.974039,10933.599601,10933.599601,11083.374938,11233.150275,10783.824264,10933.599601,10883.674488,10733.899151],"costs":[5,12,4,0.5],"breakdown":[10.501,12.6012,8.4008,14],"max_drawdown":13.460307},"Low":{"strategy":[9996.3,10076.2,10111.1,10321,10330.9,10630.8,10835.7,10623.1176,10309.0176,10286.9176,9912.8176,9648.7176,9620.6176,9388.5176,9583.8072,9822.7072,10199.6072,10507.5072,10267.4072,10713.3072,10930.2072,10826.3992,10927.2992,11063.1992,10700.0992,10820.9992,10793.8992,10672.7992],"equal_weight":[9996.001599,9996.001599,10145.941623,10245.901639,10345.861655,10545.781687,10795.681727,10695.721711,10345.861655,10395.841663,9896.041583,9596.161535,9496.201519,9246.301479,9496.201519,9646.141543,10095.961615,10395.841663,10095.961615,10695.721711,10945.621751,10945.621751,11095.561775,11245.501799,10795.681727,10945.621751,10895.641743,10745.701719],"costs":[1,4,1,0.1],"breakdown":[2.1002,4.2004,2.1002,2.8],"max_drawdown":13.355689},"Stress":{"strategy":[9929.5,10006.5,10038.5,10245.5,10252.5,10549.5,10751.5,10491.955,10174.955,10149.955,9772.955,9505.955,9474.955,9239.955,9421.51,9657.51,10031.51,10336.51,10093.51,10536.51,10750.51,10613.485,10711.485,10844.485,10478.485,10596.485,10566.485,10442.485],"equal_weight":[9925.558313,9925.558313,10074.441687,10173.69727,10272.952854,10471.46402,10719.602978,10620.347395,10272.952854,10322.580645,9826.30273,9528.53598,9429.280397,9181.141439,9429.280397,9578.163772,10024.813896,10322.580645,10024.813896,10620.347395,10868.486352,10868.486352,11017.369727,11166.253102,10719.602978,10868.486352,10818.858561,10669.975186],"costs":[25,60,20,3],"breakdown":[52.505,63.006,42.004,84],"max_drawdown":14.058922}}}</script>
 <script>
 "use strict";

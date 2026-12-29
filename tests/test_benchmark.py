@@ -299,3 +299,176 @@ def test_static_paper_preview_keeps_runner_separate():
     for forbidden in ("state.json", "fetch(", "XMLHttpRequest", "WebSocket", "sendBeacon",
                       "EventSource", "<form", "https://", "halt_reason", "venues", "order_id"):
         assert forbidden not in page
+
+
+# Forward paper trial. All dates, prices and decisions are isolated fixtures.
+def _snapshot(n=30):
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assets = {}
+    for key, symbol in zip(("bitcoin","ethereum","solana","xrp"), ("BTC","ETH","SOL","XRP")):
+        days = []
+        for i in range(n):
+            day = base + timedelta(days=i)
+            days.append(dict(day=day.date().isoformat(), close=100 + i if symbol=="ETH" else 100,
+                             asOf=(day + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z")))
+        assets[key] = dict(symbol=symbol, days=days, latest=days[-1].copy())
+    return dict(provider="Alchemy Prices API", currency="USD", assets=assets), base + timedelta(days=n, hours=5)
+
+
+def _advance(root, n=30, init=False):
+    from trader.benchmark import advance_trial
+    return advance_trial(root, *_snapshot(n), initialize=init)
+
+
+def test_trial_next_close_costs_and_repeated_run(tmp_path):
+    start = _advance(tmp_path, init=True)
+    assert not start["fills"] and start["equity"] == 100000
+    assert start["pending"] == [["ETH/USD", "buy", round(2000/129, 8)]]
+    assert _advance(tmp_path) == start
+    tick = _advance(tmp_path, 31)
+    assert tick == _advance(tmp_path, 31)
+    assert not tick["pending"] and len(tick["fills"]) == 1
+    assert tick["fills"][0]["price"] == pytest.approx(130*1.001)
+    assert tick["equity"] == pytest.approx(100000 - round(2000/129,8)*130*(1.001**2-1))
+    assert tick["basket"] == pytest.approx(100000/1.001**2)
+    assert tick["smallBasket"] == pytest.approx(92000 + 8000/1.001**2)
+    assert tick["cashBenchmark"] == 100000
+    later = _advance(tmp_path, 32)
+    assert not later["fills"] and later["equity"] > tick["equity"]
+    assert later["basket"] == pytest.approx(tick["basket"]*(3 + 131/130)/4)
+
+
+@pytest.mark.parametrize("bad", ["gap","repeat","ticker","missing","future","unit","nan","range",
+                                 "source","stale","latest","revised","incomplete","tz","ambiguous"])
+def test_trial_refuses_invalid_input(tmp_path, bad):
+    from trader.benchmark import advance_trial
+    before = _advance(tmp_path,init=True)
+    doc, now = _snapshot(31)
+    item = doc["assets"]["bitcoin"]
+    rows = item["days"]
+    if bad=="gap": rows.pop(-3)
+    if bad=="repeat": rows.append(rows[-1])
+    if bad=="ticker": item["symbol"]="ETH"
+    if bad=="missing": del doc["assets"]["solana"]
+    if bad=="future": now -= timedelta(days=1)
+    if bad=="unit": doc["currency"]="EUR"
+    if bad=="nan": rows[-2]["close"]=float("nan")
+    if bad=="range": rows[-2]["close"]=0
+    if bad=="source": doc["provider"]="other"
+    if bad=="stale": now += timedelta(days=1)
+    if bad=="latest": item["latest"]["day"]="2024-01-01"
+    if bad=="revised": rows[0]["close"]=88
+    if bad=="incomplete": rows[-2]["asOf"]=rows[-1]["asOf"]
+    if bad=="tz": now = now.replace(tzinfo=None)
+    if bad=="ambiguous": doc["assets"]["other"]=item
+    with pytest.raises(ValueError):
+        advance_trial(tmp_path, doc, now)
+    assert _advance(tmp_path)==before
+
+
+def test_trial_restart_and_gaps(tmp_path):
+    with pytest.raises(ValueError): _advance(tmp_path)
+    _advance(tmp_path,init=True)
+    with pytest.raises(ValueError): _advance(tmp_path,init=True)
+    with pytest.raises(ValueError): _advance(tmp_path,32)
+    _advance(tmp_path,31)
+    with pytest.raises(ValueError): _advance(tmp_path)
+    (tmp_path/"HALT").touch()
+    with pytest.raises(ValueError): _advance(tmp_path,32)
+
+
+def test_trial_rejects_tampered_decision(tmp_path):
+    import sqlite3
+    _advance(tmp_path, init=True)
+    db = sqlite3.connect(tmp_path/"trial.sqlite")
+    with db:
+        db.execute("UPDATE days SET receipt = '{}'")
+    db.close()
+    with pytest.raises(ValueError): _advance(tmp_path,31)
+
+
+def test_trial_gap_at_execution_limit(tmp_path):
+    from trader.benchmark import advance_trial
+    _advance(tmp_path, init=True)
+    doc, now = _snapshot(31)
+    item = doc["assets"]["ethereum"]
+    item["days"][-1]["close"] = item["latest"]["close"] = 1500
+    tick = advance_trial(tmp_path, doc, now)
+    assert not tick["fills"] and tick["rejected"] == ["ETH/USD"]
+    assert tick["equity"] == 100000
+
+
+def test_trial_command_never_uses_general_runner(tmp_path, monkeypatch, capsys):
+    from scripts import run
+
+    doc, now = _snapshot()
+
+    class Clock:
+        @staticmethod
+        def now(zone):
+            return now
+
+    monkeypatch.setattr(run, "datetime", Clock)
+    monkeypatch.setattr(run, "__file__", str(tmp_path/"scripts"/"run.py"))
+    monkeypatch.setattr(run, "main", lambda: pytest.fail("entered general runner"))
+    monkeypatch.setattr(run, "load_dotenv", lambda: pytest.fail("attempted credential loading"))
+    snapshot = tmp_path/"snapshot.json"
+    snapshot.write_text(json.dumps(doc), encoding="utf-8")
+    assert run.paper_trial([str(snapshot),"--initialize"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["mode"] == "paper" and not first["fills"]
+    assert run.paper_trial([str(snapshot)]) == 0
+    assert json.loads(capsys.readouterr().out) == first
+    for flag in ("--push", "--live", "--strategy", "--venue"):
+        with pytest.raises(SystemExit):
+            run.paper_trial([str(snapshot),flag])
+    snapshot.write_text('{"currency":"USD","currency":"NOK"}', encoding="utf-8")
+    assert run.paper_trial([str(snapshot)]) == 1
+    assert not (tmp_path/"site").exists()
+
+
+def test_trial_keep_going_on_rolling_window_and_exit(tmp_path):
+    from trader.benchmark import advance_trial
+    _advance(tmp_path, init=True)
+    _advance(tmp_path, 31)
+    for n in range(32, 45):
+        doc, now = _snapshot(n)
+        for asset in doc["assets"].values():
+            asset["days"] = asset["days"][-30:]
+            if asset["symbol"] == "ETH":
+                for row in asset["days"]:
+                    if row["day"] >= "2026-02-01":
+                        row["close"] = 90
+                asset["latest"] = asset["days"][-1]
+        receipt = advance_trial(tmp_path, doc, now)
+        if receipt["fills"]:
+            assert receipt["fills"][0]["side"] == "sell"
+            assert receipt["cash"] == receipt["equity"] < 100000
+            assert not receipt["holdings"]
+            assert receipt == advance_trial(tmp_path, doc, now)
+            return
+    pytest.fail("position was never closed")
+
+
+def test_trial_deleted_tail_cannot_be_replaced(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    _advance(tmp_path,init=True)
+    _advance(tmp_path,31)
+    with closing(sqlite3.connect(tmp_path/"trial.sqlite")) as db, db:
+        db.execute("DELETE FROM days WHERE day=(SELECT MAX(day) FROM days)")
+    with pytest.raises(ValueError,match="incomplete or modified"):
+        _advance(tmp_path,31)
+
+
+def test_trial_standalone_dispatch_without_venue_packages(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+    script = Path(__file__).resolve().parents[1]/"scripts"/"run.py"
+    snapshot = tmp_path/"invalid.json"
+    snapshot.write_text("{}", encoding="utf-8")
+    result = subprocess.run([sys.executable, "-B", "-S", str(script), "paper-trial", str(snapshot)],
+                            capture_output=True, text=True, cwd=tmp_path, timeout=15)
+    assert result.returncode == 1
+    assert "Paper trial stopped" in result.stderr and "Traceback" not in result.stderr

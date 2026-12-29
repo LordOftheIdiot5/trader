@@ -37,6 +37,51 @@ point the public domain at a preview. If a separate release is approved,
 retain the last verified two-file version. Roll back to that version if a
 check fails, or withdraw the preview if there is no verified baseline.
 
+## Private forward trial
+
+The offline command uses a local copy of the approved Nordl daily USD snapshot.
+It reads no exchange keys, places no external orders and runs no scheduler.
+Keep both the input and the SQLite ledger outside the public site.
+
+```sh
+# Start once with yesterday's finalized UTC closes.
+python scripts/run.py paper-trial /private/daily-prices.json --initialize
+# Advance with each subsequent daily snapshot, in order.
+python scripts/run.py paper-trial /private/daily-prices.json
+```
+
+The trial fixes BTC, ETH, SOL and XRP. It uses 30 consecutive closes to form
+the first 10/30 moving-average decision. No historical fills are imported.
+Each entry sizes 2% of available simulated cash at the signal price. The next
+daily close settles the pending quantities after risk checks. Fees and adverse
+slippage are each 10 basis points per side. Unfilled risk refusals appear
+under `rejected`. There are no short sales. The simulated USD 100,000 account
+limits orders to USD 10,000, daily gross trades to USD 30,000 and positions
+to five. The realized daily loss stop is USD 5,000.
+
+Compare equity with cash, an equal-dollar passive basket, and a passive basket
+investing 2% per asset and leaving 92% in cash. Both baskets pay entry costs
+at the first eligible fill date. Open holdings use closing marks without
+hypothetical exit charges. This is a simplified simulation without order book
+depth or guaranteed fills. No result establishes future performance.
+
+The private file `var/forward-paper/trial.sqlite` stores the warm-up and the
+dated decisions in transactions. Preserve the same ledger across runs. A
+duplicate date returns the saved receipt. Missing days, revisions to retained
+prices and failed replays stop processing. Preserve the database and investigate
+before continuing. Never reset a failed trial to improve the result. Place
+`var/forward-paper/HALT` to pause. Keep independent backups, since a local
+database cannot detect replacement of the entire ledger with an older copy.
+
+### Cloudflare option for later review
+
+Keep the static page independent. A future scheduled Worker could validate
+completed observations and serialize each day's transition in one Durable
+Object with SQLite storage. Compare against this evaluator on the same
+fixtures before activation. Keep the journal private, expose only reviewed
+aggregates and never bind exchange credentials. The local command does not
+provision that service or publish any results.
+
 ## Separate Python engine
 
 The remaining notes describe the existing independent engine and venue

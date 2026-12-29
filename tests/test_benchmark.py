@@ -1354,3 +1354,25 @@ def test_offline_volume_module_has_no_external_clients():
     code = dict(_research_modules(root))[path]
     assert (b"def volume_confirmations(" in code) == (b"def volume_confirmations(" in (root/path).read_bytes())
     assert b"import ccxt" not in code and b"import alpaca" not in code
+
+
+def test_close_requires_private_grant_and_never_retries(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from trader.benchmark import scheduled_paper, TemporaryPaperSource
+    from trader.strategies import crossover
+    calls = []
+    _, now = _snapshot(31)
+
+    async def stock(db, clock, fetch, *, official):
+        calls.append(official)
+        raise TemporaryPaperSource("stop")
+
+    monkeypatch.setattr(crossover,"advance_stock_trial",stock)
+    env = SimpleNamespace(TRIAL_DB=None, STOCK_DB=object(), STOCK_ENABLED="1",
+                          STOCK_SOURCE=SimpleNamespace(fetch=object()), STOCK_BASIS="official_close")
+    for grant in [None, "wrong", "xosl-five-private-paper-v1"]:
+        env.STOCK_GRANT=grant
+        with pytest.raises(RuntimeError,match="stocks"):
+            asyncio.run(scheduled_paper(env, now, None))
+    assert calls==[True]

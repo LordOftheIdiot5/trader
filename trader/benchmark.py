@@ -879,7 +879,15 @@ async def scheduled_paper(env, now, fetch):
             stock_fetch = getattr(source, "fetch", None)
             if stock_fetch is None:
                 raise ValueError("Stock service unavailable")
-            result = await _market_attempt(advance_stock_trial, env.STOCK_DB, now, stock_fetch, _oslo_day)
+            basis = getattr(env, "STOCK_BASIS", None)
+            if basis == "official_close":
+                if getattr(env, "STOCK_GRANT", None) != "xosl-five-private-paper-v1":
+                    raise ValueError("Missing private close grant")
+                result = await advance_stock_trial(env.STOCK_DB, now, stock_fetch, official=True)
+            elif basis is None:
+                result = await _market_attempt(advance_stock_trial, env.STOCK_DB, now, stock_fetch, _oslo_day)
+            else:
+                raise ValueError("Unknown stock basis")
             if result == "halted":
                 failed.append("stocks")
         except PaperGap as gap:

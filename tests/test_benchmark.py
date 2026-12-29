@@ -669,7 +669,7 @@ class _PrivateD1:
 
             async def first(self, column):
                 assert column == "envelope"
-                result = parent.db.execute(sql).fetchone()
+                result = parent.db.execute(sql, getattr(self, 'values', ())).fetchone()
                 return result[0] if result else None
 
             async def run(self):
@@ -1376,3 +1376,139 @@ def test_close_requires_private_grant_and_never_retries(monkeypatch):
         with pytest.raises(RuntimeError,match="stocks"):
             asyncio.run(scheduled_paper(env, now, None))
     assert calls==[True]
+
+
+def _daily_reports(trial, kind, book="crypto"):
+    return [json.loads(row[0]) for row in trial.db.execute(
+        "SELECT report FROM paper_daily_journal WHERE book=? AND kind=? ORDER BY event_key",
+        (book, kind))]
+
+
+def test_private_daily_journals_stay_separate(cloud_trial):
+    import asyncio
+    import sqlite3
+    from types import SimpleNamespace
+    from trader import benchmark as b
+    stock = object.__new__(_PrivateD1)
+    stock.before_write = None
+    stock.lose_response = False
+    stock.db = sqlite3.connect(":memory:", isolation_level=None)
+    stock.db.execute(b.DAILY_JOURNAL_SCHEMA)
+    stock.db.execute("CREATE TABLE stock_trial(id, envelope)")
+    stock.db.execute("INSERT INTO stock_trial VALUES(1, '{}')")
+    env = SimpleNamespace(TRIAL_DB=cloud_trial, STOCK_DB=stock, STOCK_ENABLED="1",
+                          STOCK_SOURCE=SimpleNamespace(fetch=object()),
+                          STOCK_BASIS="official_close", PAPER_RESEARCH="1")
+    cloud_trial.db.execute(b.DAILY_JOURNAL_SCHEMA)
+    cloud_trial.unpause()
+    doc, now = _snapshot(31)
+    with pytest.raises(RuntimeError, match="review: stocks$"):
+        asyncio.run(b.scheduled_paper(env, now, _local_feed(doc)))
+    assert not _daily_reports(cloud_trial, "attempt", "stocks")
+    assert not _daily_reports(stock, "attempt", "crypto")
+    assert _daily_reports(stock, "attempt", "stocks")[0]["status"] == "failed"
+    assert len(_daily_reports(cloud_trial, "session")) == 2
+
+
+def test_journal_recovery_duplicates_and_failures(cloud_trial):
+    import asyncio
+    from types import SimpleNamespace
+    from trader import benchmark as b
+    t = cloud_trial
+    t.db.execute(b.DAILY_JOURNAL_SCHEMA)
+    t.unpause()
+    env = SimpleNamespace(TRIAL_DB=t, PAPER_RESEARCH="1")
+    doc, now = _snapshot(31)
+    asyncio.run(b.scheduled_paper(env, now, _local_feed(doc)))
+    saved = t.state()
+    seed, day = _daily_reports(t, "session")
+    assert [seed["origin"], day["origin"]] == ["recovered", "forward"]
+    assert seed["orders"][0]["status"] == "pending"
+    fill, = day["orders"]
+    assert fill["status"] == "filled" and fill["decisionAt"] == seed["decisionAt"]
+    assert fill["price"] == pytest.approx(130 * 1.001)
+    assert day["costs"] == pytest.approx(fill["fee"] + fill["slippage"])
+    assert day["pnl"] == pytest.approx(-day["costs"])
+    assert len(day["decisions"]) == 4 and "marks" not in day
+    asyncio.run(b.scheduled_paper(env, now + timedelta(minutes=1), _local_feed(doc)))
+    with pytest.raises(RuntimeError, match="crypto"):
+        asyncio.run(b.scheduled_paper(env, now + timedelta(minutes=2), _local_feed("sensitive-feed")))
+    attempts = _daily_reports(t, "attempt")
+    assert sorted(x["status"] for x in attempts) == ["duplicate", "failed", "recorded"]
+    assert "sensitive-feed" not in json.dumps(attempts)
+    assert _daily_reports(t, "session") == [seed, day] and t.state() == saved
+    t.db.execute("DELETE FROM paper_daily_journal WHERE kind='session' AND event_key=?", (day["session"],))
+    asyncio.run(b.scheduled_paper(env, now + timedelta(minutes=3), _local_feed(doc)))
+    recovered = _daily_reports(t, "session")
+    assert len(recovered) == 2 and recovered[1]["origin"] == "recovered"
+    assert recovered[1]["orders"] == day["orders"] and t.state() == saved
+    with pytest.raises(RuntimeError, match="crypto missed"):
+        asyncio.run(b.scheduled_paper(env, now + timedelta(days=2), _local_feed(doc)))
+    assert _daily_reports(t, "attempt")[-1]["status"] == "missed"
+
+
+def test_daily_journal_failure_does_not_repeat_market(cloud_trial):
+    import asyncio
+    from types import SimpleNamespace
+    from trader import benchmark as b
+    cloud_trial.unpause()
+    doc, now = _snapshot(31)
+    env = SimpleNamespace(TRIAL_DB=cloud_trial, PAPER_RESEARCH="1")
+    calls = []
+
+    async def source(url, **opts):
+        calls.append(url)
+        return await _local_feed(doc)(url, **opts)
+
+    with pytest.raises(RuntimeError, match="journal incomplete"):
+        asyncio.run(b.scheduled_paper(env, now, source))
+    assert len(calls) == 1 and len(cloud_trial.receipt()["fills"]) == 1
+    saved = cloud_trial.state()
+    cloud_trial.db.execute(b.DAILY_JOURNAL_SCHEMA)
+    asyncio.run(b.scheduled_paper(env, now+timedelta(minutes=1), source))
+    assert cloud_trial.state() == saved
+    assert [x["origin"] for x in _daily_reports(cloud_trial, "session")] == ["recovered"] * 2
+
+
+@pytest.mark.parametrize("hour", [11, 18])
+def test_daily_stock_simulation_and_historical_provenance(hour):
+    from trader import benchmark as b
+    from trader.strategies import crossover as c
+    calendar = c._close_calendar()
+    log, prior = [], {}
+    for d in (29, 30):
+        now = datetime(2026, 12, d, hour, tzinfo=timezone.utc)
+        days = c._sessions(calendar, now.date())
+        prices = {s: [dict(date=day, close=str(100+calendar["sessions"].index(day)))
+                      for day in days] for s in c._OSLO}
+        prior = c._paper_day(prior, prices, days, calendar, now, basis="official_close")
+        prior["closeReceipt"] = "a" * 64
+        log.append({k: v for k, v in prior.items() if k not in ("proofs", "calendar")})
+
+    def project():
+        raw = c._json(dict(version=1, state=prior, log=log, digest=c._digest([prior, log])))
+        return list(b._daily_rows("stocks", raw, now))
+
+    first, second = project()
+    assert {x["reason"] for x in first["decisions"]} == {"fast_above_flat"}
+    assert len(second["orders"]) == 5
+    if hour == 18:
+        assert all(o["status"] == "carried" and o["decisionAt"] == first["decisionAt"]
+                   for o in second["orders"])
+        return
+    assert {x["reason"] for x in second["decisions"]} == {"already_held"}
+    fill = second["orders"][0]
+    assert fill["decisionAt"] == first["decisionAt"] and fill["priceSource"] == "simulated"
+    assert fill["price"] == pytest.approx((100+calendar["sessions"].index(days[-1]))*1.001)
+    assert "closeReceipt" not in second and "proofs" not in second
+    prior["fills"][0]["price"] *= 2
+    with pytest.raises(ValueError):
+        project()
+    for f in prior["fills"]:
+        f.pop("price")
+    prior.pop("reasons")
+    log[-1].pop("reasons")
+    _, older = project()
+    assert older["orders"][0]["priceSource"] == "derived_from_charges"
+    assert older["orders"][0]["price"] == pytest.approx(fill["price"])
+    assert {x["reason"] for x in older["decisions"]} == {"not_recorded"}

@@ -631,3 +631,104 @@ def test_competition_fails_as_a_unit(fault):
         warm = warm[:-1]+((replace(warm[-1][0], observed=plan.training_end-timedelta(hours=1)),),)
     with pytest.raises(ValueError):
         simulate_contenders(plan, warm, ((mark,),)+rows[1:], currency=currency)
+
+
+def _committed_crypto_research(tmp_path, n=33):
+    from tests.test_state import _private_trial
+    from tests.test_benchmark import _snapshot
+    trial, now = _private_trial(tmp_path, n)
+    archive = []
+    for key, asset in _snapshot(n)[0]["assets"].items():
+        for row in asset["days"]:
+            stamp = row["asOf"]
+            archive.append(dict(asset_id=key, symbol=asset["symbol"], currency="USD",
+                                utc_day=stamp[:10], observed_at=stamp,
+                                received_at=stamp[:11]+"02:00:00Z", price=row["close"],
+                                market_cap=10000, volume=150 if stamp[:10] == str(now.date()) else 100))
+    return dict(as_of=now, crypto_rows=archive, crypto_envelope=json.dumps(trial.state()))
+
+
+def test_offline_pass_reports_eligible_rules_without_changing_the_book(tmp_path):
+    from copy import deepcopy
+    from trader.strategy import private_research_pass
+    case = _committed_crypto_research(tmp_path)
+    before = deepcopy(case)
+    result = private_research_pass(**case)
+    assert case == before and result == private_research_pass(**case)
+    assert result["mode"] == "research_only" and result["stocks"]["status"] == "inactive"
+    book = result["crypto"]
+    assert book["status"] == "active" and book["readyDays"] == book["timelyDays"] == 33
+    assert book["trends"]["breadth"] == 1
+    eth = book["trends"]["assets"]["ETH"]
+    assert eth["relative_volume"] == eth["turnover_pct"] == 1.5
+    assert eth["volatility_pct"] > 0
+    group = book["comparison"]
+    assert group["sessions"] == 3 and group["insufficient_history"] is True
+    assert set(group["rules"]) == {"sma_10_30", "momentum_20", "breakout_20_10"}
+    assert group["rules"]["sma_10_30"]["net_pct"] > group["rules"]["sma_10_30"]["stress_pct"]
+    assert all(item not in json.dumps(result) for item in
+               ("pending", "holdings", "received_at", "cash", "ledger", "quantity"))
+
+
+@pytest.mark.parametrize("reason", ["backfill", "gap", "duplicate", "future", "delayed",
+                                     "ambiguous", "mismatch", "corrupt", "short", "wrong_day"])
+def test_invalid_or_late_research_never_produces_contender_performance(tmp_path, reason):
+    from trader.strategy import private_research_pass
+    args = _committed_crypto_research(tmp_path, 31 if reason == "short" else 33)
+    rows, now = args["crypto_rows"], args["as_of"]
+    if reason == "backfill":
+        for item in rows:
+            item["received_at"] = now.isoformat()
+    elif reason == "gap":
+        del rows[10]
+    elif reason == "duplicate":
+        rows.append(dict(rows[10]))
+    elif reason == "future":
+        rows[-1]["received_at"] = (now+timedelta(seconds=1)).isoformat()
+    elif reason == "delayed":
+        args["as_of"] = now+timedelta(hours=2)
+        rows[-1]["received_at"] = (now+timedelta(hours=1)).isoformat()
+    elif reason == "ambiguous":
+        rows[-1]["symbol"] = "BTC"
+    elif reason == "mismatch":
+        rows[-1]["price"] += 1
+    elif reason == "corrupt":
+        args["crypto_envelope"] = "private-secret"
+    elif reason == "wrong_day":
+        args["as_of"] += timedelta(days=1)
+    result = private_research_pass(**args)
+    book = result["crypto"]
+    assert not book["comparison"]["rules"]
+    assert book["comparison"]["insufficient_history"]
+    if reason == "backfill":
+        assert book["timelyDays"] == 1 and book["trends"]["breadth"] == 1
+    if reason == "corrupt":
+        assert book["status"] == "invalid" and "private-secret" not in json.dumps(result)
+    if reason == "wrong_day":
+        assert book["status"] == "stale"
+
+
+def test_missing_optional_analytics_remain_unknown(tmp_path):
+    from trader.strategy import private_research_pass
+    args = _committed_crypto_research(tmp_path)
+    args["crypto_rows"][-1].update(volume=None, market_cap=0)
+    book = private_research_pass(**args)["crypto"]
+    assert book["comparison"]["rules"]
+    asset = book["trends"]["assets"]["XRP"]
+    assert asset["relative_volume"] is asset["turnover_pct"] is None
+    with pytest.raises(ValueError):
+        private_research_pass(as_of=NOW.replace(tzinfo=None), crypto_rows=[])
+
+
+def test_research_never_substitutes_later_data_for_an_earlier_gap(tmp_path):
+    from trader.strategy import private_research_pass
+    sample = _committed_crypto_research(tmp_path, 35)
+    sample["crypto_rows"][2]["received_at"] = sample["as_of"].isoformat()
+    report = private_research_pass(**sample)["crypto"]
+    assert report["readyDays"] == 35 and report["timelyDays"] == 32
+    assert report["comparison"]["sessions"] == 2
+    sample["crypto_rows"] = []
+    empty = private_research_pass(**sample)["crypto"]
+    assert empty["status"] == "active" and empty["dataStatus"] == "unavailable"
+    assert empty["trends"]["assets"]["ETH"]["relative_volume"] is None
+    assert not empty["comparison"]["rules"]

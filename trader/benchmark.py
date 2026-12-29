@@ -535,7 +535,7 @@ def _trial_rows(records, switch):
     from dataclasses import replace
     from datetime import timedelta
     from .adapters.paper import PaperVenue
-    from .risk import RiskGuard, RiskLimits, RiskRejection
+    from .risk import PaperDrawdown, RiskGuard, RiskLimits, RiskRejection
     from .strategies.crossover import Crossover
     from .strategy import Context, PriceHistory
 
@@ -545,12 +545,17 @@ def _trial_rows(records, switch):
                         max_open_positions=5, daily_loss_limit=5000,
                         symbol_allowlist=symbols, allow_short=False, slippage_bps=50)
     risk = RiskGuard(limits, switch)
+    # The verified seed is all cash. Rebuild its high-water mark from the
+    # sealed series, leaving the seed and prior decision bytes unchanged.
+    drawdown = PaperDrawdown.start(initial)
     history = PriceHistory(maxlen=30)
     rule = Crossover(symbols, fast=10, slow=30, allocation=0.02)
     pending, marks, basket = [], {}, {}
     venue = PaperVenue(marks.__getitem__, initial, slippage_bps=10, fee_bps=10)
     previous = None
     for index, (day, observed, values) in enumerate(records):
+        if switch.engaged or drawdown.halted:
+            raise ValueError("Cannot advance a halted paper trial")
         if (previous and day != previous + timedelta(days=1)) or set(values) != set(symbols):
             raise ValueError("Missing close or unexpected symbol")
         if any(type(v) is not float or not 0 < v < 1e15 for v in values.values()):
@@ -567,7 +572,12 @@ def _trial_rows(records, switch):
             continue
         if index == 30:
             basket = {s: initial / len(symbols) / marks[s] / 1.001**2 for s in symbols}
-        for intent in pending:
+        # Use this close before settling yesterday's instructions. Recheck
+        # after every fill so the cost of one order can stop the next.
+        marked, eligible = drawdown.mark(day, venue.equity(), pending)
+        if marked.halted:
+            switch.engage("Paper portfolio drawdown stop")
+        for intent in eligible:
             symbol = intent.symbol
             positions = venue.positions()
             held = positions[symbol].quantity if symbol in positions else 0
@@ -581,6 +591,14 @@ def _trial_rows(records, switch):
             risk.record_fill(fill.quantity * fill.price, venue.realised_pnl - before)
             fills.append(dict(symbol=symbol, side=fill.side, quantity=fill.quantity,
                               price=fill.price, fee=fill.fee, decisionDay=str(previous)))
+            # Each intraday check uses the same immutable prior checkpoint.
+            # Only the final post-cost valuation advances the session peak.
+            marked, _ = drawdown.mark(day, venue.equity())
+            if marked.halted:
+                switch.engage("Paper portfolio drawdown stop")
+            if switch.engaged:
+                break
+        drawdown = marked
         context = Context(now, marks.copy(), venue.positions(), venue.cash(), "paper", history)
         pending = [] if switch.engaged else rule.decide(context)
         passive = sum(q * marks[s] for s, q in basket.items()) if basket else initial
@@ -746,6 +764,8 @@ async def _load_cloud_trial(db):
         raise ValueError("Paper ledger paused or missing")
     seed, ledger = json.loads(envelope)
     warm, days = _open_ledger(seed, ledger)
+    if json.loads(days[-1][3], object_pairs_hook=_unique_trial_fields)["halted"]:
+        raise ValueError("Cannot resume a halted paper trial")
     return seed, ledger, warm, days
 
 

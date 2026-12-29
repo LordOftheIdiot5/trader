@@ -274,3 +274,15 @@ def audit_issuer_snapshot(control, directory, feed, sources, *, receipt):
         comparison.append(dict(listingId=listing, priceOnly=signal, events=events,
                                coverage=coverage, research=action))
     return dict(mode="research_only", decisionAt=cutoff.isoformat(), comparison=comparison)
+
+
+def committed_issuer_counts(control, snapshot):
+    """Only an independent receipt can support a match or a verified zero."""
+    if not isinstance(snapshot, dict):
+        raise ValueError("Missing archived issuer snapshot")
+    checked = audit_issuer_snapshot(control, snapshot["directory"], snapshot["feed"],
+                                    snapshot["sources"], receipt=snapshot["receipt"])
+    rows = checked["comparison"]
+    _check(rows and all(row["coverage"] in ("no_match", "matched") for row in rows))
+    return dict(status="verified", matched=sum(row["coverage"] == "matched" for row in rows),
+                events=sum(row["events"] for row in rows))

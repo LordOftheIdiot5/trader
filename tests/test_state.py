@@ -416,3 +416,92 @@ def test_owner_crypto_explicit_loss_stop(tmp_path):
     report = _owner(now, db)["crypto"]
     assert report["status"] == "halted" and not report["pending"]
     assert report["drawdownPct"] >= 5
+
+
+def test_research_rows_are_private_session_specific_and_idempotent(monkeypatch):
+    import asyncio
+    import json
+    import sqlite3
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from trader import strategy, state
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE paper_research(book TEXT,session TEXT,report TEXT,PRIMARY KEY(book,session))")
+    seen = []
+    now = datetime(2026, 12, 29, 11, 2, tzinfo=timezone.utc)
+
+    class Query:
+        def __init__(self, sql):
+            self.sql = sql
+
+        def bind(self, *args):
+            self.args = args
+            return self
+
+        async def run(self):
+            assert self.sql == state._RESEARCH_WRITE
+            conn.execute(self.sql, self.args)
+
+        async def first(self, name):
+            if name == "envelope":
+                return "frozen decision"
+            return conn.execute(self.sql, self.args).fetchone()[0]
+
+    class Input:
+        status = 200
+
+        async def fetch(self, url, redirect):
+            assert url == "https://inputs.internal/history" and redirect == "error"
+            return self
+
+        async def text(self):
+            return '[{"volume": 5}]'
+
+    def analyze(**kwargs):
+        assert kwargs["crypto_rows"] == [{"volume": 5}]
+        assert kwargs["stock_envelope"] is None
+        seen.append(kwargs["crypto_envelope"])
+        return dict(mode="research_only", crypto=dict(session="2026-12-28", status="active",
+                    trends={"breadth": len(seen)}))
+
+    monkeypatch.setattr(strategy, "private_research_pass", analyze, raising=False)
+    env = SimpleNamespace(TRIAL_DB=SimpleNamespace(prepare=Query), INPUTS=Input(), PAPER_RESEARCH="1")
+    assert asyncio.run(state.capture_disclosures(env)) is None
+    for _ in range(2):
+        asyncio.run(state.record_research(env, now))
+    assert seen == ["frozen decision"]*2
+    assert conn.execute("SELECT count(*) FROM paper_research").fetchone()[0] == 1
+    for session in ("2026-12-27", "2026-12-28"):
+        report = dict(session=session, status="active", observedAt=now.isoformat())
+        asyncio.run(state._attach_research(env, "crypto", report, now))
+        if session == "2026-12-28":
+            assert report["research"]["trends"]["breadth"] == 1
+        else:
+            assert "research" not in report
+        assert "frozen decision" not in json.dumps(report)
+    conn.close()
+
+
+def test_private_inputs_whitelist(monkeypatch):
+    import subprocess
+    from scripts.run import _RESEARCH_INPUTS
+
+    code = _RESEARCH_INPUTS.replace("export default {", "const worker={") + """
+    const env={ARCHIVE:{prepare(sql){
+      if(!sql.startsWith('SELECT') || !sql.includes('LIMIT 1720') || !sql.includes('alchemy_history_observations')) throw Error();
+      return {all:async()=>({success:true,results:[{volume:2}]})}
+    }}};
+    for(const path of ['history?sql=x','data/private.json','data/news-universe/2026-1.json','other']){
+      const r=await worker.fetch(new Request('https://inputs.internal/'+path),env);
+      if(r.status!==404)throw Error();
+    }
+    const r=await worker.fetch(new Request('https://inputs.internal/history'),env);
+    if(r.status!==200 || (await r.json())[0].volume!==2)throw Error();
+    const denied=await worker.fetch(new Request('https://inputs.internal/history',{method:'POST'}),env);
+    if(denied.status!==404)throw Error();
+    globalThis.fetch=async url=>new Response(new Uint8Array(6000001));
+    const large=await worker.fetch(new Request('https://inputs.internal/data/news-store/2026-12.json'),env);
+    if(large.status!==503)throw Error();
+    """
+    subprocess.run(["node", "--input-type=module"], input=code.encode(), check=True, timeout=15)

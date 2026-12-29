@@ -406,3 +406,108 @@ def simulate_contenders(plan, warmup, marks, *, currency):
         results[rule] = tuple(steps)
         evaluate_holdout(plan, results[rule])
     return results
+
+
+def _comparison_status(status="unavailable"):
+    return dict(status=status, sessions=0, insufficient_history=True, rules={})
+
+
+def _research_comparison(timely, symbols, now):
+    from .benchmark import Holdout, evaluate_contenders
+
+    if len(timely) < 32:
+        return _comparison_status("insufficient")
+    # The ledger has exactly 29 seed observations. After a gap, accumulate
+    # another full 30-mark warm-up before evaluating any new decision.
+    warm = tuple(batch for _, batch in timely[:30])
+    dates, marks = zip(*timely[30:])
+    plan = Holdout(symbols, timely[29][0], dates, 100000, 2*86400, 10, 0, 10, 100, 10000)
+    runs = simulate_contenders(plan, warm, marks, currency="USD")
+    report = evaluate_contenders(plan, runs, currency="USD", as_of=now)
+    rules = {}
+    for name, result in report["strategies"].items():
+        base = result["base"]
+        score = base["strategy"]
+        rules[name] = dict(net_pct=score["return_pct"],
+                           stress_pct=result["stress"]["strategy"]["return_pct"],
+                           drawdown_pct=score["max_drawdown_pct"],
+                           turnover_pct=score["turnover_pct"],
+                           passive_pct=base["small_basket"]["return_pct"],
+                           round_trips=base["concentration"]["round_trips"])
+    return dict(status="ready", sessions=len(marks),
+                insufficient_history=report["insufficient_history"], rules=rules)
+
+
+def _crypto_diagnostics(envelope, rows, now):
+    from .state import _crypto_book
+
+    result = dict(status="waiting", session=None, dataStatus="unavailable",
+                  readyDays=0, timelyDays=0, trends=None, comparison=_comparison_status())
+    if envelope is None:
+        return result
+    try:
+        book = _crypto_book(envelope, now)
+    except Exception:
+        return dict(result, status="invalid")
+    result.update(status=book["status"], session=book.get("session"))
+    if book["status"] != "active":
+        return result
+    try:
+        from .adapters.quotes import committed_crypto_inputs
+        ledger = json.loads(envelope)[1]
+        trends, count, timely, symbols = committed_crypto_inputs(ledger, rows, now)
+        json.dumps(trends, allow_nan=False)
+    except Exception:
+        return dict(result, dataStatus="invalid")
+    result.update(readyDays=count, timelyDays=len(timely), trends=trends,
+                  dataStatus="ready" if count >= 30 else "incomplete" if rows else "unavailable")
+    try:
+        comparison = _research_comparison(timely, symbols, now)
+        json.dumps(comparison, allow_nan=False)
+        result["comparison"] = comparison
+    except Exception:
+        result["comparison"] = _comparison_status("invalid")
+    return result
+
+
+def _stock_diagnostics(envelope, snapshot, now):
+    from .state import _stock_book
+
+    # Oslo stores observation fingerprints and account receipts, not raw
+    # price history. Never reconstruct contender marks from holdings or fees.
+    result = dict(status="inactive", session=None, comparison=_comparison_status(),
+                  disclosures=dict(status="unavailable", matched=None, events=None))
+    if envelope is None:
+        return result
+    try:
+        book = _stock_book(envelope, now)
+    except Exception:
+        return dict(result, status="invalid")
+    result.update(status=book["status"], session=book.get("session"))
+    if book["status"] == "active" and snapshot is not None:
+        try:
+            from .desk.research import committed_issuer_counts
+            control = json.loads(envelope)["log"][-1]
+            result["disclosures"] = committed_issuer_counts(control, snapshot)
+        except Exception:
+            # A missing or mismatched receipt says nothing about issuer activity.
+            pass
+    return result
+
+
+def private_research_pass(*, as_of, crypto_rows, crypto_envelope=None,
+                          stock_envelope=None, issuer_snapshot=None):
+    """Read-only diagnostics of previously committed paper sessions.
+
+    Pass the archived Alchemy rows and the two owner SQL result strings.
+    Issuer evidence must be pinned independently against the stock log tail.
+    Rule comparisons are offline, with additive costs and reset positions.
+    A timely input alone cannot establish an unseen performance record.
+    Nothing here can change the strategy or place a trade.
+    """
+    from .benchmark import _utc
+    if not _utc(as_of):
+        raise ValueError("Expected an explicit UTC cutoff")
+    return dict(mode="research_only", asOf=as_of.isoformat(),
+                crypto=_crypto_diagnostics(crypto_envelope, crypto_rows, as_of),
+                stocks=_stock_diagnostics(stock_envelope, issuer_snapshot, as_of))

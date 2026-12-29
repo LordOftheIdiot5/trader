@@ -217,11 +217,14 @@ if __name__ == "__main__" and sys.argv[1:2] == ["paper-worker"]:
 _OSLO_CLOSE_INPUTS = r"""// No routes or public URL. Only the daily worker may call this service,
 // after its unique D1 attempt claim. No caller-supplied symbols or dates.
 const pilots={EQNR:"NO0010096985",DNB:"NO0010161896",MOWI:"NO0003054108",TEL:"NO0010063308",ORK:"NO0003733800"};
-const holidays=new Set(["2026-12-24","2026-12-25","2026-12-31","2027-01-01"]);
+const holidays=new Set(["2026-12-24","2026-12-25","2026-12-31","2027-01-01",
+  "2027-03-25","2027-03-26","2027-03-29","2027-05-06","2027-05-17","2027-12-24","2027-12-31"]);
 const check=x=>{if(!x)throw Error("Unavailable")};
 function sessions(){
-  const today=new Date(Date.now()+3600000).toISOString().slice(0,10);
-  check(today>="2026-12-29" && today<="2027-01-31");
+  const now=Date.now();
+  const summer=now>=Date.parse("2027-03-28T01:00Z") && now<Date.parse("2027-10-31T01:00Z");
+  const today=new Date(now+(summer?7200000:3600000)).toISOString().slice(0,10);
+  check(today>="2026-12-29" && today<="2027-12-31");
   const days=[];
   for(let d=new Date("2026-11-13T00:00Z");d.toISOString().slice(0,10)<today;d.setUTCDate(d.getUTCDate()+1)){
     const day=d.toISOString().slice(0,10);
@@ -347,7 +350,7 @@ function utcStamp(value) {
 function pendingRule(b,c) {
   if(c==="NOK" && b.basis==="official_close"){
     return (b.nextSession?"Next session to check: "+day(b.nextSession)+". ":"Waiting for another verified session. ")+
-      "Orders need a later official close. Decisions from 13:00 UTC onward skip that day's close.";
+      "Orders need a later official close. Orders must precede 14:00 Oslo time, or noon on 24 March 2027.";
   }
   if (!b.nextSession) return c==="NOK"?"Waiting for the next verified Oslo session.":
     "Waiting for the next completed daily close.";
@@ -619,7 +622,7 @@ function body(b,c,fast) {
   const prefix=c==="NOK"?"vs Oslo basket":"vs full basket";
   const preview=b.pending.map(o=>side(o.side)+" "+symbol(o.symbol)).join(" · ");
   const stockBasis=c==="NOK" && b.basis==="official_close"?
-    '<p class="note">Simulated at official closes. Orders placed before 13:00 UTC can use that session once verified.</p>':"";
+    '<p class="note">Simulated at official closes. Only later eligible sessions can fill an order.</p>':"";
   return `${badge}${stockBasis}${updated}${warning}
     <div class="brief${stop?" warning":""}">${preview||next}${preview?'<p class="note">'+next+'</p>':""}</div>
     <div class="value">${cash(b.equity)} <small>${c}</small></div>

@@ -119,7 +119,11 @@ _OSLO = {
 _INITIAL_NOK = 100_000
 _STOCK_SOURCE = "https://stock.internal/v1/xosl/paper"
 _KNOWN_CALENDAR = "cash-dec2026-jan2027-v3"
-_CLOSED = {"2026-12-24", "2026-12-25", "2026-12-31", "2027-01-01"}
+# Euronext cash Oslo, https://www.euronext.com/en/trading/trading-hours-holidays
+_CLOSE_END = date(2027, 12, 31)
+_CLOSED = {"2026-12-24", "2026-12-25", "2026-12-31", "2027-01-01",
+           "2027-03-25", "2027-03-26", "2027-03-29", "2027-05-06",
+           "2027-05-17", "2027-12-24", "2027-12-31"}
 _FEED = {
     "schemaVersion": 1, "source": "Euronext", "mic": "XOSL", "currency": "NOK",
     "sourceWindow": "PREVIOUS_TRADING_DAY", "officialClose": False,
@@ -247,9 +251,7 @@ def _paper_day(prior, histories, window, calendar, now, *, basis="unadjusted_las
 
     def eligible(key, when):
         if official:
-            # Conservative order cutoff (14:00 local) within the reviewed winter
-            # calendar. Settlement is modelled, never an observed trade time.
-            return when < _utc(window[-1] + "T13:00:00Z")
+            return when < _close_times(window[-1])[0]
         return _utc(histories[key][-1]["lastTradeAt"]) > when
 
     session = window[-1]
@@ -326,7 +328,7 @@ def _paper_day(prior, histories, window, calendar, now, *, basis="unadjusted_las
                 cash += gross - fee
             costs += slip + fee
             current["fills"].append(dict(listingId=s,
-                                         tradeAt=(session + "T15:30:00Z" if official else histories[s][-1]["lastTradeAt"]),
+                                         tradeAt=(_close_times(session)[1] if official else histories[s][-1]["lastTradeAt"]),
                                          fee=float(fee), slippage=float(slip), **order))
 
     equity = cash + sum(q * prices[s] for s, q in holdings.items())
@@ -372,11 +374,26 @@ def _benchmark_start(prices):
     return {"cash": float(cash), "holdings": holdings}
 
 
-def _close_calendar():
+def _close_calendar(*, legacy=False):
     start = date(2026, 11, 13)
-    days = [start + timedelta(days=i) for i in range(80)]
-    return {"from": str(start), "through": "2027-01-31", "id": "xosl-winter-2026-close",
+    end = date(2027, 1, 31) if legacy else _CLOSE_END
+    days = (start + timedelta(days=i) for i in range((end-start).days+1))
+    return {"from": str(start), "through": str(end),
+            "id": "xosl-winter-2026-close" if legacy else "xosl-cash-2027-close",
             "sessions": [str(d) for d in days if d.weekday() < 5 and str(d) not in _CLOSED]}
+
+
+def _close_times(day):
+    # Model timestamps, not exchange prints. Keep the original 14:00 local
+    # order cutoff. On the 13:10 CET half-day require orders before noon.
+    d = _date(day)
+    _require(date(2026, 11, 13) <= d <= _CLOSE_END and d.weekday() < 5 and day not in _CLOSED)
+    noon = _utc(day + "T12:00:00Z")
+    offset = _oslo_time(noon) - noon
+    early = day == "2027-03-24"
+    cutoff = noon - offset + timedelta(hours=0 if early else 2)
+    mark = noon - offset + timedelta(minutes=70 if early else 270)
+    return cutoff, mark.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _close_projection(body, calendar, now):
@@ -400,10 +417,11 @@ def _close_projection(body, calendar, now):
 async def _advance_official(db, now, fetch, prior, clock):
     calendar = _close_calendar()
     today = _oslo_day(now)
-    _require(date(2026, 12, 29) <= today <= date(2027, 1, 31))
+    _require(date(2026, 12, 29) <= today <= _CLOSE_END)
     window = _sessions(calendar, today)
     if prior:
-        _require(prior["calendar"] == calendar and set(prior["proofs"]) == set(_OSLO))
+        _require(prior["calendar"] in (calendar, _close_calendar(legacy=True))
+                 and set(prior["proofs"]) == set(_OSLO))
         _require(_utc(prior["decisionAt"]) <= now and prior["session"] <= window[-1])
         if prior["session"] == window[-1]:
             return None
@@ -555,7 +573,7 @@ def validate_oslo_history(raw, *, receipt_sha256, calendar, grant, now):
     try:
         _require(type(now) is datetime and now.utcoffset() == timedelta(0))
         today = _oslo_day(now)
-        _require(date(2026, 12, 29) <= today <= date(2027, 1, 31))
+        _require(date(2026, 12, 29) <= today <= _CLOSE_END)
         days = _sessions(calendar, today)
         # The original calendar check only covers Dec/Jan. Check November too.
         expected = []

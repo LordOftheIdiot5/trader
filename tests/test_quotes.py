@@ -544,3 +544,33 @@ for(mode of ["holiday","missing","duplicate","wrong","redirect","blocked"]){
 }
 """,encoding="utf-8")
     subprocess.run(["node",str(test)],check=True,timeout=15)
+
+
+def test_worker_calendar_matches_daily_every_day_through_2027(tmp_path):
+    import ast,json,shutil,subprocess
+    from datetime import date,timedelta
+    from pathlib import Path
+    from trader.strategies.crossover import _close_calendar
+    if not shutil.which("node"):
+        pytest.skip("Node required for service calendar replay")
+    tree=ast.parse((Path(__file__).parents[1]/"scripts/run.py").read_bytes())
+    adapter=next(n.value.value for n in tree.body if isinstance(n,ast.Assign)
+                 and getattr(n.targets[0],"id",None)=="_OSLO_CLOSE_INPUTS")
+    js=tmp_path/"calendar.mjs"
+    js.write_text(adapter+"""
+const result=[];
+for(let t=Date.parse("2027-01-01T11:02Z"); t<Date.parse("2028-01-01T00:00Z");t+=86400000){
+ Date.now=()=>t;result.push(sessions());
+}
+Date.now=()=>Date.parse("2027-06-15T22:30Z");
+result.push(sessions());
+Date.now=()=>Date.parse("2027-12-31T23:30Z");
+let blocked=false;
+try{sessions()}catch{blocked=true}
+if(!blocked)throw Error("expiry");
+console.log(JSON.stringify(result));
+""",encoding="utf-8")
+    result=json.loads(subprocess.check_output(["node",str(js)],timeout=15))
+    sessions=_close_calendar()["sessions"]
+    days=[date(2027,1,1)+timedelta(days=i) for i in range(365)]+[date(2027,6,16)]
+    assert result==[[s for s in sessions if s<str(d)][-30:] for d in days]

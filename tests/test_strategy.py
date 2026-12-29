@@ -1258,3 +1258,52 @@ def test_bad_close_consumes_one_attempt_only(change):
     with pytest.raises(ValueError):
         _close_run(db)
     assert db.stored()=={}
+
+
+def test_xosl_2027_calendar_and_legacy_ledger_transition():
+    from trader.strategies.crossover import _close_calendar, _digest
+    from trader.state import _stock_book
+    db = _close_db()
+    _close_run(db)
+    saved = db.stored()
+    saved["state"]["calendar"] = _close_calendar(legacy=True)
+    saved["digest"] = _digest([saved["state"],saved["log"]])
+    db.connection.execute("UPDATE stock_trial SET envelope=?",(json.dumps(saved),))
+    old = _stock_book(json.dumps(saved),datetime.fromisoformat("2026-12-29T17:00:00+00:00"))
+    assert len(old["pending"]) == 5
+    assert _close_run(db, "2026-12-30") == "recorded"
+    assert db.stored()["log"][0] == saved["log"][0]
+    assert db.stored()["state"]["calendar"]["through"] == "2027-12-31"
+    assert len(db.stored()["state"]["fills"]) == 5
+    db = _close_db()
+    _close_run(db, "2027-01-30")
+    assert _close_run(db, "2027-02-01") == "duplicate"
+    assert _close_run(db, "2027-02-02") == "recorded"
+    assert db.stored()["state"]["session"] == "2027-02-01"
+    with pytest.raises(ValueError):
+        _close_run(db,"2028-01-03")
+
+
+@pytest.mark.parametrize("day,previous", [
+    ("2027-03-30","2027-03-24"), ("2027-05-07","2027-05-05"),
+    ("2027-05-18","2027-05-14"), ("2027-12-27","2027-12-23"),
+    ("2027-12-31","2027-12-30")])
+def test_xosl_official_2027_holidays(day, previous):
+    db = _close_db()
+    _close_run(db,day)
+    assert db.stored()["state"]["session"] == previous
+
+
+@pytest.mark.parametrize("start,review,hour,mark",[
+    ("2027-03-24","2027-03-25",10,"12:10"),("2027-03-24","2027-03-25",11,None),
+    ("2027-03-30","2027-03-31",11,"14:30"),("2027-03-30","2027-03-31",12,None),
+    ("2027-11-01","2027-11-02",12,"15:30"),("2027-11-01","2027-11-02",13,None)])
+def test_xosl_cutoff_and_report(start,review,hour,mark):
+    from trader.state import _stock_book
+    db = _close_db()
+    _close_run(db,start,hour)
+    _close_run(db,review)
+    report=_stock_book(json.dumps(db.stored()),datetime.fromisoformat(review+"T15:00:00+00:00"))
+    assert len(report["fills"]) == (5 if mark else 0)
+    if mark:
+        assert all(f["tradeAt"]==start+"T"+mark+":00Z" for f in db.stored()["state"]["fills"])

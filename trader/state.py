@@ -230,3 +230,233 @@ def paper_comparison(reviews, *, as_of):
     if type(reviews) is not dict or not reviews.keys() <= _PAPER_BOOKS.keys():
         return {book: {"status": "unverified"} for book in _PAPER_BOOKS}
     return {book: _paper_review(book, reviews.get(book), now) for book in _PAPER_BOOKS}
+
+
+# Internal service projection only. Never pass a book to a public renderer.
+# D1 reads are individually atomic. A bad ledger must not hide the other trial.
+_OWNER_SQL = {
+    "crypto": "SELECT json_array(seed,ledger,paused) AS envelope FROM paper_trial WHERE id=1",
+    "stocks": "SELECT envelope FROM stock_trial WHERE id=1",
+}
+
+
+def _check(ok):
+    if not ok:
+        raise ValueError("Invalid private trial")
+
+
+def _amount(value):
+    _check(type(value) in (float, int) and math.isfinite(value) and value >= 0)
+    return value
+
+
+def _max_drawdown(history):
+    peak, drawdown = 100000, 0.
+    for point in history:
+        equity = _amount(point["equity"])
+        peak = max(peak, equity)
+        drawdown = max(drawdown, (peak - equity) * 100 / peak)
+        for key in ("basket", "smallBasket"):
+            if point[key] is not None:
+                _amount(point[key])
+    return drawdown
+
+
+def _book(currency, row, at, history, pending, fills, holdings, signals, costs, readiness):
+    status = "halted" if row["halted"] else "active" if history else "warming"
+    return dict(currency=currency, status=status, start=100000,
+                session=row["session"] if currency == "NOK" else row["day"],
+                observedAt=at.isoformat(), sessions=len(history),
+                equity=_amount(row["equity"]), cash=_amount(row["cash"]),
+                fees=sum(_amount(f["fee"]) for f in fills), costs=_amount(costs),
+                drawdownPct=_max_drawdown(history), history=history, pending=pending,
+                fills=fills, holdings=[dict(symbol=k, quantity=_amount(q))
+                                       for k, q in sorted(holdings.items())],
+                signals=[dict(symbol=k, action=v) for k, v in sorted(signals.items())],
+                readiness=readiness)
+
+
+def _crypto_book(raw, now):
+    from .benchmark import _open_ledger, _trial_transition, _TrialPause, _TRIAL
+
+    _check(len(raw) <= 1_600_000)
+    seed, ledger, paused = json.loads(raw)
+    _check(type(paused) is int and paused in (0, 1))
+    warm, days = _open_ledger(seed, ledger)
+    # Force a duplicate step so the writer reproduces every saved decision
+    # from the stored observations. No network access or appended decisions.
+    cutoff = date.fromisoformat(days[-1][0])
+    current, entry = _trial_transition(warm, days, {}, cutoff, now, _TrialPause())
+    _check(entry is None and (not current["halted"] or paused))
+    if paused and not current["halted"]:
+        return dict(status="paused", currency="USD")
+    if cutoff < now.date() - timedelta(days=1) and not current["halted"]:
+        return dict(status="stale", currency="USD")
+    history, fills, costs = [], [], 0.
+    for day, _, values, encoded in days:
+        row, marks = json.loads(encoded), json.loads(values)
+        _check(not row["halted"] or day == str(cutoff))
+        # The passive portfolios are funded on the first *executable* close.
+        history.append(dict(day=row["day"], equity=row["equity"],
+                            basket=row["basket"] if history else None,
+                            smallBasket=row["smallBasket"] if history else None))
+        for f in row["fills"]:
+            costs += f["fee"] + abs(f["price"] - marks[f["symbol"]]) * f["quantity"]
+            fills.append(dict(day=row["day"], symbol=f["symbol"], side=f["side"],
+                              quantity=_amount(f["quantity"]), fee=f["fee"]))
+    pending, signals = [], {s+"/USD": "hold" for s in _TRIAL.values()}
+    for symbol, side, qty in current["pending"]:
+        pending.append(dict(day=str(cutoff), symbol=symbol, side=side, quantity=_amount(qty)))
+        signals[symbol] = side
+    return _book("USD", current, _utc(current["savedUTC"]), history, pending, fills,
+                 current["holdings"], {} if current["halted"] else signals, costs, [])
+
+
+def _stock_book(raw, now):
+    from .strategies.crossover import _digest, _unique, _sessions, _oslo_day, _OSLO, _date
+    from .strategies.crossover import _utc as stamp
+
+    _check(len(raw) <= 850_000)
+    data = json.loads(raw, object_pairs_hook=_unique)
+    if data == {}:
+        return dict(status="waiting", currency="NOK")
+    state, log = data["state"], data["log"]
+    _check(type(data["version"]) is int and data["version"] == 1
+           and isinstance(log, list) and log and data["digest"] == _digest([state, log]))
+    _check(_digest(log[-1]) == _digest({k: v for k, v in state.items()
+                                       if k not in ("calendar", "proofs")}))
+    calendar, ids = state["calendar"], set(_OSLO)
+    as_of = _oslo_day(now)
+    if as_of > _date(calendar["through"]):
+        return dict(status="stale", currency="NOK")
+    window = _sessions(calendar, as_of)
+    _check(set(state["proofs"]) == ids)
+    expected = _sessions(calendar, _oslo_day(stamp(state["decisionAt"])))
+    for key, proofs in state["proofs"].items():
+        count = state["readiness"][key]
+        _check(isinstance(proofs, dict) and len(proofs) == count
+               and (not count or sorted(proofs) == expected[-count:])
+               and all(re.fullmatch("[0-9a-f]{64}", v) for v in proofs.values()))
+
+    def symbol(key):
+        _check(key in ids)
+        return key.split(":")[-1]
+
+    def order(key, obj):
+        _check(obj["side"] in ("buy", "sell") and type(obj["quantity"]) is int
+               and obj["quantity"] > 0)
+        return dict(symbol=symbol(key), side=obj["side"], quantity=obj["quantity"])
+
+    history, fills, held, outstanding = [], [], {}, {}
+    prev, dated, costs, peak = None, {}, 0., 100000
+    cash, passive = 100000., None
+    for row in log:
+        at, day = stamp(row["decisionAt"]), row["session"]
+        _check(row["mode"] == "paper" and row["currency"] == "NOK"
+               and row["basis"] == "unadjusted_last_trade" and row["cashBenchmark"] == 100000
+               and at <= now and _date(day) < _oslo_day(at) and day in calendar["sessions"])
+        pos = calendar["sessions"].index(day)
+        _check(not prev or (pos > 0 and prev["session"] == calendar["sessions"][pos-1]
+                            and stamp(prev["decisionAt"]) < at and not prev["halted"]))
+        _check(pos+1 == len(calendar["sessions"]) or
+               str(_oslo_day(at)) <= calendar["sessions"][pos+1])
+        dated[row["decisionAt"]] = day
+        counts = row["readiness"]
+        _check(set(counts) == ids and all(type(n) is int and 0 <= n <= min(pos+1, 30)
+                                        for n in counts.values()))
+        ready = min(counts.values()) == 30
+        _check(ready or not history)
+        _check(not prev or all(counts[k] >= prev["readiness"][k] for k in ids))
+        _amount(row["cash"])
+        peak = max(peak, _amount(row["equity"]))
+        _check(row["halted"] is (row["equity"] <= peak * .95))
+        _check(type(row["holdings"]) is dict and set(row["holdings"]) <= ids)
+        _check(type(row["fills"]) is list and type(row["pending"]) is dict)
+        for f in row["fills"]:
+            k, decision = f["listingId"], f["decisionAt"]
+            _check(k in outstanding)
+            prior = outstanding.pop(k)
+            _check(all(prior[a] == f[a] for a in ("side", "quantity", "decisionAt"))
+                   and stamp(decision) < stamp(f["tradeAt"]) <= at
+                   and str(_oslo_day(stamp(f["tradeAt"]))) == day)
+            if f["side"] == "buy":
+                _check(k not in held)
+                held[k] = f["quantity"]
+            else:
+                _check(held.pop(k) == f["quantity"])
+            # Reconcile cash from recorded simulated charges (0.1% per side).
+            fee, slip = _amount(f["fee"]), _amount(f["slippage"])
+            gross = slip * (1001 if f["side"] == "buy" else 999)
+            _check(slip > 0 and math.isclose(gross * .001, fee))
+            cash += (-gross if f["side"] == "buy" else gross) - fee
+            costs += fee + slip
+            fills.append(dict(day=day, fee=f["fee"], **order(k, f)))
+        _check(math.isclose(cash, row["cash"], abs_tol=1e-8)
+               and (row["equity"] > row["cash"] if held else row["equity"] == row["cash"])
+               and _digest(held) == _digest(row["holdings"])
+               and math.isclose(costs, _amount(row["costs"]), abs_tol=1e-8))
+        if row["halted"]:
+            _check(not row["pending"])
+        else:
+            _check(all(row["pending"][k] == v for k, v in outstanding.items()))
+        actions = {}
+        for k, o in row["pending"].items():
+            order(k, o)
+            if k not in outstanding:
+                _check(o["decisionAt"] == row["decisionAt"])
+                _check((o["side"] == "buy" and k not in held)
+                       or (o["side"] == "sell" and held[k] == o["quantity"]))
+                actions[k] = o["side"]
+        outstanding = row["pending"].copy()
+        signals = {k: actions.get(k, "hold") for k in ids} if ready and not row["halted"] else {}
+        _check(signals == row["signals"])
+        if ready:
+            basket = row["benchmark"]
+            _check(row["peak"] == peak)
+            if basket is None:
+                _check(not passive and not held and not fills)
+            else:
+                _check(history and set(basket["holdings"]) == ids
+                       and all(type(q) is int and q >= 0 for q in basket["holdings"].values())
+                       and _amount(basket["cash"]) <= 100000)
+                terms = basket["holdings"], basket["cash"]
+                _check(passive is None or terms == passive)
+                passive = terms
+            history.append(dict(day=day, equity=row["equity"], smallBasket=None,
+                                basket=None if basket is None else _amount(basket["equity"])))
+        else:
+            _check(row["cash"] == row["equity"] == 100000 and not outstanding
+                   and row["benchmark"] is None)
+        prev = row
+    if not state["halted"] and state["session"] != window[-1]:
+        return dict(status="stale", currency="NOK")
+    pending = [dict(day=dated[o["decisionAt"]], **order(k, o)) for k, o in outstanding.items()]
+    return _book("NOK", state, at, history, pending, fills, {symbol(k): v for k, v in held.items()},
+                 {symbol(k): v for k, v in signals.items()}, state["costs"],
+                 [dict(symbol=symbol(k), sessions=n) for k, n in sorted(counts.items())])
+
+
+async def owner_report(env, now):
+    """Private service binding only. No HTTP handler, provider calls, writes or logs."""
+    now = _utc(now)
+    result = {}
+    for book, currency in _PAPER_BOOKS.items():
+        status = "unavailable"
+        try:
+            if book == "stocks" and getattr(env, "STOCK_ENABLED", None) != "1":
+                result[book] = dict(status="inactive", currency=currency)
+                continue
+            db = env.STOCK_DB if book == "stocks" else env.TRIAL_DB
+            raw = await db.prepare(_OWNER_SQL[book]).first("envelope")
+            if raw is None:
+                result[book] = dict(status="waiting", currency=currency)
+                continue
+            status = "invalid"
+            report = (_stock_book if book == "stocks" else _crypto_book)(raw, now)
+            json.dumps(report, allow_nan=False)
+            result[book] = report
+        except KeyError:
+            result[book] = dict(status="incomplete", currency=currency)
+        except Exception:
+            result[book] = dict(status=status, currency=currency)
+    return result

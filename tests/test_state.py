@@ -234,3 +234,185 @@ def test_site_ships_only_missing_review_states_and_isolated_synthetic_prices():
         assert text in html
     for key in ("account_id", '"positions"', "holdings", "equity", "private_key", "state.json"):
         assert key not in html
+
+
+# Exercise the private service with the production ledger writers and fixtures.
+# SQLite's query-only flag prevents even a transient write by the reader.
+def _owner(now, crypto=None, stocks=None, enabled="1"):
+    import asyncio
+    from types import SimpleNamespace
+    from trader.state import owner_report
+
+    for conn in [crypto.db if crypto else None, stocks.connection if stocks else None]:
+        if conn is not None:
+            conn.execute("PRAGMA query_only=ON")
+    env = SimpleNamespace(TRIAL_DB=crypto, STOCK_DB=stocks, STOCK_ENABLED=enabled)
+    return asyncio.run(owner_report(env, now))
+
+
+def _private_trial(path, n=30):
+    from tests.test_benchmark import _advance, _PrivateD1, _cloud, _snapshot
+    _advance(path, init=True)
+    db = _PrivateD1(path)
+    db.unpause()
+    for size in range(31, n + 1):
+        _cloud(db, size)
+    return db, _snapshot(n)[1]
+
+
+def test_owner_crypto_pending_then_filled(tmp_path):
+    import json
+    from tests.test_benchmark import _cloud, _snapshot
+    db, now = _private_trial(tmp_path)
+    result = _owner(now, db, enabled="0")
+    assert result["stocks"] == {"status": "inactive", "currency": "NOK"}
+    first = result["crypto"]
+    assert first["status"] == "active" and first["sessions"] == 1
+    assert first["currency"] == "USD" and first["cash"] == first["start"] == 100000
+    assert not first["fills"] and not first["holdings"] and not first["fees"]
+    assert first["history"][0]["basket"] is None
+    assert first["pending"] == [dict(day="2026-01-30", symbol="ETH/USD", side="buy",
+                                     quantity=db.receipt()["pending"][0][2])]
+    assert {"symbol": "ETH/USD", "action": "buy"} in first["signals"]
+    db.db.execute("PRAGMA query_only=OFF")
+    _cloud(db, 31)
+    report = _owner(_snapshot(31)[1], db)["crypto"]
+    assert report["sessions"] == 2 and report["status"] == "active"
+    assert not report["pending"] and report["equity"] < report["start"]
+    assert report["costs"] > report["fees"] > 0 and report["drawdownPct"] > 0
+    assert report["history"][-1]["smallBasket"] == db.receipt()["smallBasket"]
+    assert report["history"][-1]["basket"] == db.receipt()["basket"]
+    assert report["fills"] == [{**first["pending"][0], "day": "2026-01-31",
+                                "fee": db.receipt()["fills"][0]["fee"]}]
+    assert set(report["holdings"][0]) == {"symbol", "quantity"}
+    assert all(secret not in json.dumps(result) for secret in
+               ("ledger", "seed", "close", "price", "asOf", "sourceSha256"))
+
+
+def test_owner_missing_paused_stale_and_replay(tmp_path):
+    from datetime import timedelta
+    from trader.benchmark import _ledger_blob
+    import json
+    db, now = _private_trial(tmp_path, 31)
+    assert _owner(now)["crypto"]["status"] == "unavailable"
+    assert _owner(now - timedelta(seconds=1), db)["crypto"]["status"] == "invalid"
+    assert _owner(now + timedelta(days=1), db)["crypto"] == dict(status="stale", currency="USD")
+    db.db.execute("PRAGMA query_only=OFF")
+    db.db.execute("UPDATE paper_trial SET paused=1")
+    assert _owner(now, db)["crypto"] == dict(status="paused", currency="USD")
+    _, warm, records = json.loads(db.state()[1])
+    for bad in [records + records[-1:], [*records[:-1], [*records[-1][:-1], '{"cash":999}']]]:
+        db.db.execute("PRAGMA query_only=OFF")
+        db.db.execute("UPDATE paper_trial SET ledger=?,paused=0", (_ledger_blob(warm, bad),))
+        assert _owner(now, db)["crypto"] == dict(status="invalid", currency="USD")
+    db.db.execute("PRAGMA query_only=OFF")
+    db.db.execute("DELETE FROM paper_trial")
+    assert _owner(now, db)["crypto"]["status"] == "waiting"
+
+
+def _private_stocks(n=32, price=None):
+    from datetime import datetime
+    from tests.test_strategy import StockDB, _stock_fixture, _run_stock
+    db = StockDB()
+    for k in range(29, n+1):
+        doc = _stock_fixture(k, price)
+        if _run_stock(db, doc) == "halted":
+            break
+    return db, datetime.fromisoformat(doc["asOf"])
+
+
+def test_owner_separates_warmup_and_stock_receipts():
+    from datetime import timedelta
+    from tests.test_strategy import StockDB
+    import json
+    db, now = _private_stocks(29)
+    assert _owner(now, stocks=StockDB())["stocks"]["status"] == "waiting"
+    book = _owner(now, stocks=db)["stocks"]
+    assert book["status"] == "warming" and book["sessions"] == 0
+    assert not book["history"] and not book["signals"]
+    assert len(book["readiness"]) == 5 and book["readiness"][0]["sessions"] == 29
+    db, now = _private_stocks(30)
+    first = _owner(now, stocks=db)["stocks"]
+    assert len(first["pending"]) == 5 and not first["fills"]
+    assert first["sessions"] == 1 and first["history"][-1]["basket"] is None
+    db, now = _private_stocks()
+    book = _owner(now, stocks=db)["stocks"]
+    assert book["currency"] == "NOK" and book["status"] == "active"
+    assert book["sessions"] == len(book["history"]) == 3 and not book["pending"]
+    assert len(book["fills"]) == len(book["holdings"]) == 5
+    assert book["fees"] > 0 and book["costs"] == db.stored()["state"]["costs"]
+    assert book["drawdownPct"] > 0 and book["history"][-1]["basket"] > 0
+    assert book["history"][-1]["smallBasket"] is None
+    assert all(k not in json.dumps(book) for k in ("ref:XOSL:", "proofs", "lastTradePrice", "digest"))
+    assert _owner(now + timedelta(days=3), stocks=db)["stocks"] == dict(status="stale", currency="NOK")
+
+
+def test_owner_stock_corruption_rejected_without_disclosing_input():
+    from trader.strategies.crossover import _digest
+    import json
+    db, now = _private_stocks()
+    original = db.stored()
+    for bad in ("duplicate", "cash", "asset", "halt", "hidden", "fills", "cashflow", "basket"):
+        data = json.loads(json.dumps(original))
+        state, log = data["state"], data["log"]
+        if bad == "duplicate":
+            log.insert(1, log[0])
+        elif bad == "cash":
+            state["cash"] = 9999999
+        elif bad == "asset":
+            log[-2]["holdings"]["private"] = 10
+        elif bad == "halt":
+            log[0]["halted"] = True
+        elif bad == "hidden":
+            log[0]["equity"] = "private"
+        elif bad == "cashflow":
+            log[-2]["cash"] += 1
+        elif bad == "basket":
+            log[-2]["benchmark"]["holdings"]["private"] = 99
+        else:
+            log[-2]["fills"] *= 2
+        data["digest"] = _digest([state, log])
+        db.connection.execute("PRAGMA query_only=OFF")
+        db.connection.execute("UPDATE stock_trial SET envelope=?", (json.dumps(data),))
+        assert _owner(now, stocks=db)["stocks"] == dict(status="invalid", currency="NOK")
+
+
+def test_owner_stock_stop_remains_visible():
+    def price(i):
+        return 100 if i < 30 else [105, 130, 160, 195, 240, 185, 142, 110, 85][i-30]
+    db, now = _private_stocks(39, price)
+    book = _owner(now, stocks=db)["stocks"]
+    assert book["status"] == "halted" and book["drawdownPct"] >= 5
+    assert not book["pending"]
+
+
+def test_owner_corrupt_or_incomplete_one_leg_never_poison_other(tmp_path):
+    import json
+    from tests.test_strategy import StockDB
+    db, now = _private_trial(tmp_path)
+    stocks = StockDB()
+    for blob, status in [('{"state":{}}', 'incomplete'), ('{"state":1,"state":2}', 'invalid'),
+                         ('private', 'invalid')]:
+        stocks.connection.execute("PRAGMA query_only=OFF")
+        stocks.connection.execute("UPDATE stock_trial SET envelope=?", (blob,))
+        result = _owner(now, db, stocks)
+        assert result["stocks"] == dict(status=status, currency="NOK")
+        assert result["crypto"]["status"] == "active"
+        assert 'private' not in json.dumps(result)
+
+
+def test_owner_crypto_explicit_loss_stop(tmp_path):
+    from tests.test_benchmark import _cloud, _local_feed, _snapshot
+    db, _ = _private_trial(tmp_path)
+    for n in range(31, 43):
+        doc, now = _snapshot(n)
+        eth = doc["assets"]["ethereum"]
+        eth["days"][30]["close"] = 500
+        for day in eth["days"][31:]:
+            day["close"] = 1
+        eth["latest"] = eth["days"][-1].copy()
+        if _cloud(db, n, source=_local_feed(doc)) == "halted":
+            break
+    report = _owner(now, db)["crypto"]
+    assert report["status"] == "halted" and not report["pending"]
+    assert report["drawdownPct"] >= 5

@@ -629,3 +629,41 @@ def test_compact_snapshot_uses_only_pinned_companion(monkeypatch):
     calls.clear()
     assert asyncio.run(state.capture_disclosures(env)) is None
     assert len(calls) == 3
+
+
+def test_owner_official_close_basis_and_cutoff():
+    import json
+    import pytest
+    from trader.state import _stock_book
+    from trader.strategies.crossover import _digest
+    from tests.test_strategy import _csv_batch
+    from tests.test_strategy import StockDB, _stock_fixture, _run_stock
+    from datetime import datetime
+    db = StockDB()
+    for count in (30,31):
+        doc = _stock_fixture(count)
+        _run_stock(db, doc)
+    now = datetime.fromisoformat(doc["asOf"])
+    data = db.stored()
+    state, log = data["state"], data["log"]
+    state["calendar"] = _csv_batch()[1]["calendar"]
+    state["calendar"]["id"] = "xosl-winter-2026-close"
+    for row in log:
+        row.update(basis="official_close", closeReceipt="a"*64)
+        for fill in row["fills"]:
+            fill["tradeAt"]=row["session"]+"T15:30:00Z"
+
+    def read():
+        state.update(log[-1])
+        data["digest"]=_digest([state,log])
+        return _stock_book(json.dumps(data),now)
+    book=read()
+    assert book["basis"]=="official_close" and len(book["fills"])==5
+    assert "closeReceipt" not in json.dumps(book)
+    log[0]["basis"]="unadjusted_last_trade"
+    with pytest.raises(ValueError):
+        read()
+    log[0]["basis"]="official_close"
+    log[-1]["fills"][0]["tradeAt"]=log[-1]["session"]+"T14:30:00Z"
+    with pytest.raises(ValueError):
+        read()

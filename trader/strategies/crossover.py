@@ -239,7 +239,19 @@ def _read_projection(doc, now):
     return window, histories, doc["calendar"], max(now, as_of)
 
 
-def _paper_day(prior, histories, window, calendar, now):
+def _paper_day(prior, histories, window, calendar, now, *, basis="unadjusted_last_trade"):
+    official = basis == "official_close"
+    _require(official or basis == "unadjusted_last_trade")
+    _require(not prior or prior["basis"] == basis)
+    price_key = "close" if official else "lastTradePrice"
+
+    def eligible(key, when):
+        if official:
+            # Conservative order cutoff (14:00 local) within the reviewed winter
+            # calendar. Settlement is modelled, never an observed trade time.
+            return when < _utc(window[-1] + "T13:00:00Z")
+        return _utc(histories[key][-1]["lastTradeAt"]) > when
+
     session = window[-1]
     counts = {s: len(rows) for s, rows in histories.items()}
     # Store fingerprints rather than retaining 30 copies of the observations.
@@ -267,7 +279,7 @@ def _paper_day(prior, histories, window, calendar, now):
             for day, digest in old.items():
                 if day >= window[0]:
                     _require(fingerprints[s].get(day) == digest)
-    current = dict(mode="paper", currency="NOK", basis="unadjusted_last_trade",
+    current = dict(mode="paper", currency="NOK", basis=basis,
                    session=session, decisionAt=now.isoformat(), readiness=counts,
                    calendar=calendar, proofs=fingerprints, signals={}, fills=[], pending={},
                    cash=_INITIAL_NOK, cashBenchmark=_INITIAL_NOK, equity=_INITIAL_NOK,
@@ -275,12 +287,12 @@ def _paper_day(prior, histories, window, calendar, now):
     # No corporate-action feed. Quarantine large unexplained jumps instead
     # of treating a possible split as profit or an entry/exit signal.
     for rows in histories.values():
-        values = [Decimal(r["lastTradePrice"]) for r in rows]
+        values = [Decimal(r[price_key]) for r in rows]
         _require(all(abs(b-a) < a * Decimal(".25") for a, b in zip(values, values[1:])))
 
     if min(counts.values()) < 30:
         return current
-    prices = {s: Decimal(rows[-1]["lastTradePrice"]) for s, rows in histories.items()}
+    prices = {s: Decimal(rows[-1][price_key]) for s, rows in histories.items()}
     pending = prior.get("pending", {})
     holdings = dict(prior.get("holdings", {}))
     cash = Decimal(str(prior.get("cash", _INITIAL_NOK)))
@@ -293,10 +305,10 @@ def _paper_day(prior, histories, window, calendar, now):
         # A late first decision holds over to the next eligible mark.
         current["basketDecisionAt"] = prior["basketDecisionAt"]
         when = _utc(current["basketDecisionAt"])
-        if not benchmark and all(_utc(histories[s][-1]["lastTradeAt"]) > when for s in _OSLO):
+        if not benchmark and all(eligible(s, when) for s in _OSLO):
             benchmark = _benchmark_start(prices)
         for s, order in pending.items():
-            if not benchmark or _utc(histories[s][-1]["lastTradeAt"]) <= _utc(order["decisionAt"]):
+            if not benchmark or not eligible(s, _utc(order["decisionAt"])):
                 current["pending"][s] = order
                 continue
             qty = order["quantity"]
@@ -314,7 +326,7 @@ def _paper_day(prior, histories, window, calendar, now):
                 cash += gross - fee
             costs += slip + fee
             current["fills"].append(dict(listingId=s,
-                                         tradeAt=histories[s][-1]["lastTradeAt"],
+                                         tradeAt=(session + "T15:30:00Z" if official else histories[s][-1]["lastTradeAt"]),
                                          fee=float(fee), slippage=float(slip), **order))
 
     equity = cash + sum(q * prices[s] for s, q in holdings.items())
@@ -334,7 +346,7 @@ def _paper_day(prior, histories, window, calendar, now):
             if s in current["pending"]:
                 current["signals"][s] = "hold"
                 continue
-            values = [Decimal(r["lastTradePrice"]) for r in histories[s]]
+            values = [Decimal(r[price_key]) for r in histories[s]]
             fast = sum(values[-10:]) * 3
             slow = sum(values)
             held = holdings.get(s, 0)
@@ -360,7 +372,59 @@ def _benchmark_start(prices):
     return {"cash": float(cash), "holdings": holdings}
 
 
-async def advance_stock_trial(db, now, fetch):
+def _close_calendar():
+    start = date(2026, 11, 13)
+    days = [start + timedelta(days=i) for i in range(80)]
+    return {"from": str(start), "through": "2027-01-31", "id": "xosl-winter-2026-close",
+            "sessions": [str(d) for d in days if d.weekday() < 5 and str(d) not in _CLOSED]}
+
+
+def _close_projection(body, calendar, now):
+    receipt = json.loads(body, object_pairs_hook=_unique)
+    _require(set(receipt) == {"raw", "receipt_sha256"})
+    grant = dict(id="xosl-official-close-history-v1", validFrom=calendar["from"],
+                 validUntil=calendar["through"], privatePaper=True, derivedRetention=True,
+                 calendarSha256=_digest(calendar), instruments=_OSLO)
+    checked = validate_oslo_history(**receipt, calendar=calendar, grant=grant, now=now)
+    _require(checked["status"] == "ready")
+    batch = json.loads(receipt["raw"], object_pairs_hook=_unique)
+    for item in batch["listings"]:
+        stamp = _utc(item["retrievedAt"])
+        _require(_oslo_day(now) == _oslo_day(stamp) and timedelta(0) <= now-stamp <= timedelta(minutes=5))
+    # Only the session and price are immutable across repeated downloads.
+    rows = {s: [{"date": day, "close": str(Decimal(str(prices[s])).normalize())}
+                for day, prices in checked["warmup"]] for s in _OSLO}
+    return rows, checked["receiptSha256"]
+
+
+async def _advance_official(db, now, fetch, prior, clock):
+    calendar = _close_calendar()
+    today = _oslo_day(now)
+    _require(date(2026, 12, 29) <= today <= date(2027, 1, 31))
+    window = _sessions(calendar, today)
+    if prior:
+        _require(prior["calendar"] == calendar and set(prior["proofs"]) == set(_OSLO))
+        _require(_utc(prior["decisionAt"]) <= now and prior["session"] <= window[-1])
+        if prior["session"] == window[-1]:
+            return None
+        if prior["session"] != window[-2]:
+            from ..benchmark import PaperGap
+            raise PaperGap(_date(next(d for d in calendar["sessions"] if d > prior["session"])))
+    # Claim before network I/O. A timeout never causes a second provider batch.
+    claim = await db.prepare("INSERT OR IGNORE INTO stock_attempt(day) VALUES(?)").bind(str(today)).run()
+    _require(claim.meta.changes == 1)
+    from ..benchmark import read_paper_feed
+    body = await read_paper_feed(fetch, "https://stock.internal/v1/xosl/closes", 160_000, stock=True)
+    decision = clock()
+    _require(decision.tzinfo == timezone.utc and now <= decision <= now + timedelta(minutes=5)
+             and _oslo_day(decision) == today)
+    histories, receipt = _close_projection(body, calendar, decision)
+    state = _paper_day(prior, histories, window, calendar, decision, basis="official_close")
+    state["closeReceipt"] = receipt
+    return state
+
+
+async def advance_stock_trial(db, now, fetch, *, official=False, clock=lambda: datetime.now(timezone.utc)):
     """One private D1 CAS. Provision stock_trial(id=1, envelope='{}') separately.
 
     The caller must supply the dedicated STOCK_SOURCE service and STOCK_DB.
@@ -382,9 +446,15 @@ async def advance_stock_trial(db, now, fetch):
             if prior["halted"]:
                 return "halted"
 
-        body = await read_paper_feed(fetch, _STOCK_SOURCE, 120_000, stock=True)
-        window, histories, calendar, decision = _read_projection(json.loads(body, object_pairs_hook=_unique), now)
-        state = _paper_day(prior, histories, window, calendar, decision)
+        _require(type(official) is bool)
+        basis = "official_close" if official else "unadjusted_last_trade"
+        _require(not prior or (prior["basis"] == basis and all(r["basis"] == basis for r in log)))
+        if official:
+            state = await _advance_official(db, now, fetch, prior, clock)
+        else:
+            body = await read_paper_feed(fetch, _STOCK_SOURCE, 120_000, stock=True)
+            window, histories, calendar, decision = _read_projection(json.loads(body, object_pairs_hook=_unique), now)
+            state = _paper_day(prior, histories, window, calendar, decision)
         if state is None:
             return "duplicate"
         log.append({k: v for k, v in state.items() if k not in ("proofs", "calendar")})

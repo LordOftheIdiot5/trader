@@ -1182,3 +1182,79 @@ def test_oslo_batch_guard(issue):
     if issue=="keys": raw=raw.replace('"close": 100','"close": 99, "close": 100')
     with pytest.raises(ValueError, match="Ineligible Oslo close history"):
         validate_oslo_history(raw, receipt_sha256=hashlib.sha256(raw.encode()).hexdigest(), **args)
+
+
+def _close_db():
+    db = StockDB()
+    db.connection.execute("CREATE TABLE stock_attempt(day TEXT PRIMARY KEY)")
+    return db
+
+
+def _close_run(db, day="2026-12-29", hour=11, mutate=None):
+    from trader.strategies.crossover import _close_calendar, _sessions
+    now = datetime.fromisoformat(f"{day}T{hour:02}:02:00+00:00")
+    calendar = _close_calendar()
+    days = _sessions(calendar, now.date())
+    doc, _ = _csv_batch()
+    for item in doc["listings"]:
+        item["retrievedAt"] = now.isoformat()
+        item["sourceUrl"] = item["sourceUrl"].split("&startDate=")[0]+f"&startDate={days[0]}&endDate={days[-1]}"
+        item["observations"] = [dict(date=d, close=100+calendar["sessions"].index(d)) for d in days]
+    if mutate:
+        mutate(doc["listings"][0])
+    raw = json.dumps(doc)
+
+    async def fetch(url, *, redirect):
+        assert url == "https://stock.internal/v1/xosl/closes" and redirect == "error"
+
+        async def body():
+            return json.dumps(dict(raw=raw, receipt_sha256=hashlib.sha256(raw.encode()).hexdigest()))
+        return SimpleNamespace(status=200, text=body)
+    return asyncio.run(advance_stock_trial(db, now, fetch, official=True, clock=lambda:now+timedelta(seconds=1)))
+
+
+@pytest.mark.parametrize("hour,filled", [(11,5),(13,0),(17,0)])
+def test_private_close_decision_precedes_eligible_price(hour,filled):
+    db = _close_db()
+    assert _close_run(db,hour=hour) == "recorded"
+    first = db.stored()["state"]
+    assert first["session"]=="2026-12-28" and first["basis"]=="official_close"
+    assert not first["fills"] and len(first["pending"]) == 5
+    assert _close_run(db,hour=hour+1) == "duplicate"
+    assert _close_run(db,"2026-12-30") == "recorded"
+    second = db.stored()["state"]
+    assert len(second["fills"])==filled and len(second["pending"])==5-filled
+    assert _close_run(db,"2026-12-31") == "recorded"
+    assert len(db.stored()["state"]["holdings"])==5
+    assert _close_run(db,"2027-01-04") == "duplicate"
+    assert db.connection.execute("SELECT count(*) FROM stock_attempt").fetchone()[0]==3
+
+
+def test_private_close_reject_changed_marks_or_missing_session():
+    from trader.benchmark import PaperGap
+    db = _close_db()
+    _close_run(db)
+    old = db.stored()
+    with pytest.raises(ValueError):
+        _close_run(db,"2026-12-30",mutate=lambda x:x["observations"][2].update(close=104))
+    with pytest.raises(ValueError):
+        _close_run(db,"2026-12-30")
+    with pytest.raises(PaperGap):
+        _close_run(db,"2026-12-31")
+    with pytest.raises(ValueError):
+        _run_stock(db, _stock_fixture())
+    assert db.stored()==old
+
+
+@pytest.mark.parametrize("change", [lambda x:x.update(retrievedAt="2026-12-29T10:00:00Z"),
+                                   lambda x:x.update(retrievedAt="2026-12-29T11:05:00Z"),
+                                   lambda x:x.update(isin="NO0000000000"),
+                                   lambda x:x["observations"].pop(),
+                                   lambda x:x["observations"][-1].update(close=1000)])
+def test_bad_close_consumes_one_attempt_only(change):
+    db = _close_db()
+    with pytest.raises(ValueError):
+        _close_run(db,mutate=change)
+    with pytest.raises(ValueError):
+        _close_run(db)
+    assert db.stored()=={}

@@ -214,6 +214,91 @@ if __name__ == "__main__" and sys.argv[1:2] == ["paper-worker"]:
 
 # Separate builds. The Access-facing module has no DB, market or runner binding.
 # The projection module has no route or public URL, only a private service binding.
+_OSLO_CLOSE_INPUTS = r"""// No routes or public URL. Only the daily worker may call this service,
+// after its unique D1 attempt claim. No caller-supplied symbols or dates.
+const pilots={EQNR:"NO0010096985",DNB:"NO0010161896",MOWI:"NO0003054108",TEL:"NO0010063308",ORK:"NO0003733800"};
+const holidays=new Set(["2026-12-24","2026-12-25","2026-12-31","2027-01-01"]);
+const check=x=>{if(!x)throw Error("Unavailable")};
+function sessions(){
+  const today=new Date(Date.now()+3600000).toISOString().slice(0,10);
+  check(today>="2026-12-29" && today<="2027-01-31");
+  const days=[];
+  for(let d=new Date("2026-11-13T00:00Z");d.toISOString().slice(0,10)<today;d.setUTCDate(d.getUTCDate()+1)){
+    const day=d.toISOString().slice(0,10);
+    if(d.getUTCDay()%6 && !holidays.has(day)) days.push(day);
+  }
+  check(days.length>=30);
+  return days.slice(-30);
+}
+function parse(text,isin,days){
+  const lines=text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  const unquote=s=>s.replace(/^"(.*)"$/,"$1");
+  check(unquote(lines[2])===isin && lines[3].split(";").map(unquote).join(";")===
+    "Date;Open;High;Low;Last;Close;Number of Shares;Number of Trades;Turnover;vwap");
+  const seen=new Set(), marks=new Map();
+  for(const line of lines.slice(4)){
+    const f=line.split(";");
+    const [,dd,mm,yyyy]=/^(\d\d)\/(\d\d)\/(\d{4})$/.exec(f[0])||[];
+    const day=yyyy+"-"+mm+"-"+dd;
+    check(new Date(day+"T00:00Z").toISOString().slice(0,10)===day);
+    if(day<days[0]||day>days.at(-1))continue;
+    check(!seen.has(day)&&f.length===10);
+    seen.add(day);
+    if(holidays.has(day)){
+      check(f.slice(1).join(";")==="-;-;-;-;-;0;0;0;-" ||
+        (f.slice(1,5).concat(f.slice(6)).every(s=>/^0+(?:[.,]0+)?$/.test(s)) && /^\d+(?:[.,]\d+)?$/.test(f[5])));
+      continue;
+    }
+    check(days.includes(day));
+    const [open,high,low,close]=[1,2,3,5].map(i=>{
+      check(/^\d+(?:\.\d+)?$/.test(f[i]));
+      const n=Number(f[i]);check(n>0&&n<1e12);return n;
+    });
+    check(low<=Math.min(open,close)&&Math.max(open,close)<=high);
+    marks.set(day,close);
+  }
+  check(marks.size===30);
+  return days.map(date=>({date,close:marks.get(date)}));
+}
+async function source(symbol,isin,days,signal){
+  const sourceUrl="https://live.euronext.com/en/ajax/AwlHistoricalPrice/getFullDownloadAjax/"+isin+
+    "-XOSL?format=csv&decimal_separator=.&date_form=d/m/Y&op=&adjusted=&base100=&startDate="+days[0]+"&endDate="+days.at(-1);
+  const r=await fetch(sourceUrl,{signal,redirect:"error",cache:"no-store",
+    headers:{Accept:"text/csv","User-Agent":"Nordl Stockwatch (+https://stocks.nordl.dev/)"}});
+  check(r.status===200&&!r.redirected&&r.url===sourceUrl);
+  const reader=r.body.getReader(), decoder=new TextDecoder("utf-8",{fatal:true});
+  let size=0,text="";
+  for(;;){
+    const {done,value}=await reader.read();
+    if(done)break;
+    size+=value.byteLength;
+    if(size>524288){await reader.cancel();throw Error("size")}
+    text+=decoder.decode(value,{stream:true});
+  }
+  return {listingId:"ref:XOSL:"+symbol,isin,mic:"XOSL",currency:"NOK",sourceUrl,
+    retrievedAt:new Date().toISOString(),observations:parse(text+decoder.decode(),isin,days)};
+}
+export default {
+  async fetch(request){
+    if(request.method!=="GET"||request.url!=="https://stock.internal/v1/xosl/closes")return new Response(null,{status:404});
+    const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),13000);
+    try{
+      const days=sessions(),listings=[];
+      for(const [symbol,isin] of Object.entries(pilots)){
+        if(listings.length)await new Promise(resolve=>setTimeout(resolve,500));
+        listings.push(await source(symbol,isin,days,abort.signal));
+      }
+      const raw=JSON.stringify({schemaVersion:1,basis:"official_close",source:"Euronext",listings});
+      const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(raw));
+      const receipt_sha256=Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,"0")).join("");
+      return Response.json({raw,receipt_sha256},{headers:{"Cache-Control":"private, no-store"}});
+    }catch{return new Response(null,{status:503})}
+    finally{clearTimeout(timeout)}
+  }
+};
+"""
+
+
 _REPORT_SERVICE = """from datetime import datetime, timezone
 import json
 from workers import WorkerEntrypoint, Response
@@ -260,6 +345,10 @@ function utcStamp(value) {
   return stamp.replace("T"," ")+" UTC";
 }
 function pendingRule(b,c) {
+  if(c==="NOK" && b.basis==="official_close"){
+    return (b.nextSession?"Next session to check: "+day(b.nextSession)+". ":"Waiting for another verified session. ")+
+      "Orders need a later official close. Decisions from 13:00 UTC onward skip that day's close.";
+  }
   if (!b.nextSession) return c==="NOK"?"Waiting for the next verified Oslo session.":
     "Waiting for the next completed daily close.";
   const next=day(b.nextSession);
@@ -472,7 +561,7 @@ function body(b,c,fast) {
   const symbol=s=>{check(symbols[c].includes(s)); return s.split("/")[0]};
   const qty=q=>amount(q).toLocaleString("en-US",{maximumFractionDigits:8});
   const side=s=>{check(s==="buy"||s==="sell");return s==="buy"?"Buy":"Sell"};
-  const rule=c==="USD"?"Completed daily USD closes · 10/30-day trend":"Oslo last trades · 10/30-session trend";
+  const rule=c==="USD"?"Completed daily USD closes · 10/30-day trend":b.basis==="official_close"?"Oslo official closes / 10- and 30-session trend":b.basis!=="unadjusted_last_trade"?"Oslo stocks":"Oslo last trades · 10/30-session trend";
   const universe=symbols[c].map(symbol).join(" · ");
   const intro=`${badge}<p class="note">${rule}</p><p>${universe}</p>`;
   if (!["warming","active","halted"].includes(b.status))
@@ -529,7 +618,9 @@ function body(b,c,fast) {
   const compare=c==="USD"?metric("vs 2% per asset",gap(last.smallBasket)):"";
   const prefix=c==="NOK"?"vs Oslo basket":"vs full basket";
   const preview=b.pending.map(o=>side(o.side)+" "+symbol(o.symbol)).join(" · ");
-  return `${badge}${updated}${warning}
+  const stockBasis=c==="NOK" && b.basis==="official_close"?
+    '<p class="note">Simulated at official closes. Orders placed before 13:00 UTC can use that session once verified.</p>':"";
+  return `${badge}${stockBasis}${updated}${warning}
     <div class="brief${stop?" warning":""}">${preview||next}${preview?'<p class="note">'+next+'</p>':""}</div>
     <div class="value">${cash(b.equity)} <small>${c}</small></div>
     <strong>${pct((b.equity/b.start-1)*100)} net</strong> · ${b.sessions} decision${b.sessions===1?"":"s"}

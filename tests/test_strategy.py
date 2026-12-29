@@ -779,3 +779,78 @@ def test_weak_volume_never_blocks_a_trend_exit():
                                 confirmations=flags)["sma_10_30"]
     assert buy.units[0] > 0 and sell.units == (0,)
     assert buy.at == sell.decision_at < sell.at
+
+
+def _official_inputs(n):
+    from trader.strategies.crossover import _digest, _OSLO
+    base = _stock_fixture(n)
+    grant = dict(base["grant"], id="xosl-official-close-history-v1",
+                 calendarSha256=_digest(base["calendar"]), instruments=dict(_OSLO))
+    docs = []
+    for day in _SESSIONS[:n]:
+        rows = [dict(listingId=k, isin=v, currency="NOK", mic="XOSL", close=100,
+                     date=day, sourceUrl=f"https://live.euronext.com/en/product/equities/{v}-XOSL")
+                for k,v in _OSLO.items()]
+        docs.append(dict(schemaVersion=1, source="Euronext", sourceUrl="https://live.euronext.com/",
+                         session=day, generated=day+"T20:00:00Z", rows=rows))
+    return docs, dict(calendar=base["calendar"], grant=grant, now=datetime.fromisoformat(base["asOf"]))
+
+
+@pytest.mark.parametrize("n", [18,29,30,36])
+def test_official_history_independent_of_execution(n):
+    from trader.strategies.crossover import official_close_history
+    docs, args = _official_inputs(n)
+    def read():
+        return official_close_history([json.dumps(d) for d in reversed(docs)], **args)
+    result = read()
+    assert set(result["consecutive"].values()) == {n}
+    assert result["status"] == ("ready" if n >= 30 else "warming")
+    assert "fills" not in result and "pending" not in result
+    if n >= 30:
+        assert [d for d, _ in result["warmup"]] == _SESSIONS[n-30:n]
+    del docs[-4]
+    assert min(read()["consecutive"].values()) == 3 and "warmup" not in read()
+    docs[-1]["rows"][0].update(priceStatus="retained",date=_SESSIONS[0])
+    assert read()["status"] == "incomplete"
+    args["grant"] = None
+    assert read() == {"status": "rights_required"}
+
+
+@pytest.mark.parametrize("issue", ["grant", "calendar", "rights", "issuer", "conflict",
+                                   "future", "duplicate", "exchange", "currency", "trade", "nan"])
+def test_official_history_fail_closed(issue):
+    from trader.strategies.crossover import official_close_history
+    docs, args = _official_inputs(30)
+    row = docs[-1]["rows"][0]
+    if issue == "grant": args["grant"]["id"] = "xosl-private-paper-v1"
+    if issue == "calendar": args["calendar"]["sessions"].pop(0)
+    if issue == "rights": args["grant"]["privatePaper"] = 1
+    if issue == "issuer": row["isin"] = docs[-1]["rows"][1]["isin"]
+    if issue == "conflict": docs[-1]["rows"].append(dict(row,close=101))
+    if issue == "future": docs[-1]["generated"] = "2027-02-02T00:00:00Z"
+    if issue == "duplicate": docs.append(docs[-1])
+    if issue == "exchange": row["mic"] = "XNAS"
+    if issue == "currency": row["currency"] = "USD"
+    if issue == "trade": row["lastTradePrice"] = "110"
+    if issue == "nan": row["close"] = float("nan")
+    with pytest.raises(ValueError):
+        official_close_history([json.dumps(d) for d in docs], **args)
+
+
+def test_extended_reviewed_calendar_warms_only_latest_thirty():
+    from trader.strategies.crossover import official_close_history, _digest
+    docs, args = _official_inputs(30)
+    # Synthetic calendar extension, independently pinned by the test policy.
+    earlier = [date(2026, 12, 1)-timedelta(days=i) for i in range(1, 160)]
+    prefix = list(reversed([str(d) for d in earlier if d.weekday() < 5][:90]))
+    args["calendar"].update({"id":"fixture-extended", "from":prefix[0],
+                             "sessions":prefix + _SESSIONS})
+    args["grant"].update(calendarSha256=_digest(args["calendar"]), validFrom=prefix[0])
+    history = [dict(docs[0],session=d,generated=d+"T20:00:00Z",
+                    rows=[dict(row,date=d) for row in docs[0]["rows"]]) for d in prefix] + docs
+    result = official_close_history(list(map(json.dumps, history)), **args)
+    assert min(result["consecutive"].values()) == 120
+    assert len(result["warmup"]) == 30 and result["warmup"][0][0] == _SESSIONS[0]
+    history[-1]["generated"] = history[-1]["session"]+"T09:30:00Z"
+    with pytest.raises(ValueError):
+        official_close_history(list(map(json.dumps, history)), **args)

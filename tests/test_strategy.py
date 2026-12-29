@@ -7,6 +7,14 @@ it spends most of its life in.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
+import sqlite3
+from datetime import date, timedelta
+from types import SimpleNamespace
+from trader.strategies.crossover import advance_stock_trial
+
 from datetime import datetime, timezone
 
 import pytest
@@ -174,3 +182,278 @@ class TestHistoryPersistence:
         feed(PriceHistory(), "BTC/USD", [9, 9, 9]).save(path)
         assert PriceHistory.load(path).series("BTC/USD") == [9, 9, 9]
         assert not list(tmp_path.glob("*.tmp")), "no temp file left behind"
+
+
+# Local SQLite with the same two calls as the private D1 binding.
+class StockDB:
+    def __init__(self):
+        self.connection = sqlite3.connect(":memory:")
+        self.connection.execute("CREATE TABLE stock_trial(id INTEGER PRIMARY KEY, envelope TEXT)")
+        self.connection.execute("INSERT INTO stock_trial VALUES(1,'{}')")
+        self.race = False
+
+    def prepare(self, sql):
+        self.sql = sql
+        return self
+
+    def bind(self, *args):
+        self.args = args
+        return self
+
+    async def first(self, key):
+        assert key == "envelope"
+        return self.connection.execute(self.sql).fetchone()[0]
+
+    async def run(self):
+        if self.race:
+            self.connection.execute("UPDATE stock_trial SET envelope='changed'")
+        result = self.connection.execute(self.sql, self.args)
+        return SimpleNamespace(meta=SimpleNamespace(changes=result.rowcount))
+
+    def stored(self):
+        return json.loads(self.connection.execute("SELECT envelope FROM stock_trial").fetchone()[0])
+
+
+_LISTINGS = {"EQNR": "NO0010096985", "DNB": "NO0010161896", "MOWI": "NO0003054108",
+             "TEL": "NO0010063308", "ORK": "NO0003733800"}
+_DAYS = [date(2026, 12, 1) + timedelta(days=i) for i in range(62)]
+_SESSIONS = [str(d) for d in _DAYS if d.weekday() < 5 and str(d) not in
+             {"2026-12-24", "2026-12-25", "2026-12-31", "2027-01-01"}]
+
+
+def _stock_fixture(n=30, price=None):
+    """Made-up marks, real reviewed session boundaries. Never call a provider."""
+    def bar(i):
+        day = _SESSIONS[i]
+        return dict(date=day, lastTradePrice=str(i+100 if price is None else price(i)),
+                    lastTradeAt=day + "T15:18:00Z", observedAt=_SESSIONS[i+1] + "T06:00:00+00:00",
+                    sourceSha256=hashlib.sha256(day.encode()).hexdigest(), observedEligibleTrades=10)
+    rows = [dict(listingId="ref:XOSL:" + k, isin=isin,
+                 observations=[bar(i) for i in range(max(0, n-30), n)])
+            for k, isin in _LISTINGS.items()]
+    return dict(schemaVersion=1, source="Euronext", mic="XOSL", currency="NOK",
+                classification="observed_central_order_book_last_trade_not_official_close",
+                officialClose=False, publicPublicationAllowed=False, commercialExportAllowed=False,
+                sourceWindow="PREVIOUS_TRADING_DAY", asOf=_SESSIONS[n] + "T07:00:00Z",
+                calendar={"id": "cash-dec2026-jan2027-v3", "from": "2026-12-01",
+                          "through": "2027-01-31", "sessions": list(_SESSIONS)},
+                grant=dict(id="xosl-private-paper-v1", validFrom="2026-12-01",
+                           validUntil="2027-02-28", privatePaper=True, derivedRetention=True),
+                listings=rows)
+
+
+def _run_stock(db, doc, *, now=None, status=200, redirected=False, text=None):
+    async def fetch(url, *, redirect):
+        assert url == "https://stock.internal/v1/xosl/paper" and redirect == "error"
+
+        async def body():
+            return json.dumps(doc) if text is None else text
+        return SimpleNamespace(status=status, text=body, redirected=redirected)
+    clock = now or datetime.fromisoformat(doc["asOf"].replace("Z", "+00:00"))
+    return asyncio.run(advance_stock_trial(db, clock, fetch))
+
+
+def test_oslo_first_decision_and_next_mark_costs():
+    db = StockDB()
+    partial = _stock_fixture()
+    partial["listings"][0]["observations"] = partial["listings"][0]["observations"][1:]
+    assert _run_stock(db, partial) == "recorded"
+    warm = db.stored()["state"]
+    assert warm["readiness"]["ref:XOSL:EQNR"] == 29 and not warm["signals"]
+    assert warm["equity"] == 100000 and not warm["pending"] and not warm["benchmark"]
+    assert _run_stock(db, _stock_fixture(31)) == "recorded"
+    first = db.stored()["state"]
+    assert len(first["pending"]) == 5 and not first["holdings"]
+    assert set(first["signals"].values()) == {"buy"}
+    assert first["equity"] == first["cashBenchmark"] and first["benchmark"] is None
+    assert _run_stock(db, _stock_fixture(32)) == "recorded"
+    saved = db.stored()
+    settled = saved["state"]
+    assert settled["equity"] == pytest.approx(100000 - 5 * 15 * 131 * .002001)
+    assert settled["costs"] == pytest.approx(100000 - settled["equity"])
+    assert len(settled["fills"]) == 5 and settled["currency"] == "NOK"
+    assert all(f["decisionAt"] < f["tradeAt"] for f in settled["fills"])
+    assert 99790 < settled["benchmark"]["equity"] < settled["equity"]
+    assert _run_stock(db, _stock_fixture(32)) == "duplicate"
+    assert db.stored() == saved
+
+
+@pytest.mark.parametrize("field,value", [
+    ("source", "Yahoo"), ("mic", "MERK"), ("currency", "USD"),
+    ("officialClose", True), ("publicPublicationAllowed", True),
+    ("commercialExportAllowed", True), ("schemaVersion", True),
+    ("classification", "close"), ("sourceWindow", "CURRENT_DAY"),
+    ("grant.privatePaper", 1), ("grant.derivedRetention", False),
+    ("grant.id", "any"), ("grant.validUntil", "2027-01-01"),
+    ("grant.validFrom", "2027-01-30"), ("grant", None),
+    ("listings.0.isin", "NO0010161896"), ("listings.0.listingId", "ref:XOSL:DNB"),
+    ("listings.0.observations.29.date", "2026-12-23"),
+    ("listings.0.observations.28.observedEligibleTrades", True),
+    ("listings.0.observations.12.sourceSha256", "a"*64),
+    ("listings.0.observations.27.lastTradePrice", "nan"),
+    ("listings.0.observations.27.lastTradePrice", "0"),
+    ("listings.0.observations.27.lastTradePrice", "64"),
+    ("listings.0.observations.27.corporateAction", "split"),
+    ("listings.0.observations.29.observedAt", _SESSIONS[30]+"T08:00:00Z"),
+    ("listings.0.observations.29.lastTradeAt", _SESSIONS[28]+"T15:00:00Z"),
+    ("calendar.through", "2027-01-01"), ("calendar.sessions.17", "2026-12-24"),
+    ("calendar.sessions.0", "2026-12-05"), ("calendar.sessions", _SESSIONS[1:]),
+])
+def test_refuse_stock_inputs(field, value):
+    db, doc = StockDB(), _stock_fixture()
+    keys = field.split(".")
+    obj = doc
+    for key in keys[:-1]:
+        obj = obj[int(key) if key.isdigit() else key]
+    obj[int(keys[-1]) if keys[-1].isdigit() else keys[-1]] = value
+    with pytest.raises(ValueError):
+        _run_stock(db, doc)
+    assert db.stored() == {}
+
+
+def test_holiday_stale_file_cannot_advance_warmup():
+    db = StockDB()
+    n = _SESSIONS.index("2026-12-28")
+    prior = _stock_fixture(n)
+    assert _run_stock(db, prior) == "recorded"
+    saved = db.stored()
+    assert saved["state"]["session"] == "2026-12-23"
+    prior["asOf"] = "2026-12-29T07:00:00Z"
+    with pytest.raises(ValueError):
+        _run_stock(db, prior)
+    assert db.stored() == saved
+    assert _run_stock(db, _stock_fixture(n+1)) == "recorded"
+
+
+def test_overlap_gap_and_revisions_do_not_change_the_ledger():
+    db = StockDB()
+    _run_stock(db, _stock_fixture())
+    initial = db.stored()
+    for n in [29, 30, 31, 32]:
+        doc = _stock_fixture(n)
+        if n in (30, 31):
+            doc["listings"][2]["observations"][-2]["lastTradePrice"] = "131"
+        with pytest.raises(ValueError):
+            _run_stock(db, doc)
+        assert db.stored() == initial
+
+
+def test_late_decision_does_not_fill_an_already_seen_trade():
+    db = StockDB()
+    doc = _stock_fixture()
+    doc["asOf"] = _SESSIONS[30] + "T17:00:00Z"
+    _run_stock(db, doc)
+    _run_stock(db, _stock_fixture(31))
+    assert not db.stored()["state"]["fills"]
+    _run_stock(db, _stock_fixture(32))
+    assert len(db.stored()["state"]["fills"]) == 5
+
+
+def test_projection_latency_and_binding_failures():
+    db, doc = StockDB(), _stock_fixture()
+    now = datetime.fromisoformat(doc["asOf"].replace("Z", "+00:00"))
+    for opts in [dict(status=503), dict(redirected=True), dict(text='{"grant":1,"grant":2}'),
+                 dict(now=now-timedelta(seconds=61)), dict(now=now+timedelta(minutes=6))]:
+        with pytest.raises(ValueError):
+            _run_stock(db, doc, **opts)
+    with pytest.raises(ValueError):
+        asyncio.run(advance_stock_trial(db, now, None))
+    assert db.stored() == {}
+    assert _run_stock(db, doc, now=now-timedelta(seconds=3)) == "recorded"
+
+
+def test_ledger_race_and_tampering():
+    db = StockDB()
+    db.race = True
+    with pytest.raises(ValueError):
+        _run_stock(db, _stock_fixture())
+    db = StockDB()
+    _run_stock(db, _stock_fixture())
+    data = db.stored()
+    data["state"]["cash"] = 777
+    db.connection.execute("UPDATE stock_trial SET envelope=?", (json.dumps(data),))
+    with pytest.raises(ValueError):
+        _run_stock(db, _stock_fixture(31))
+
+
+def test_simulated_drawdown_halts_future_decisions():
+    db = StockDB()
+
+    def price(i):
+        return 100 if i < 30 else [105, 130, 160, 195, 240, 185, 142, 110, 85][i-30]
+
+    for n in range(30, 40):
+        status = _run_stock(db, _stock_fixture(n, price))
+        if status == "halted":
+            break
+    assert status == "halted"
+    saved = db.stored()
+    assert saved["state"]["halted"] and not saved["state"]["pending"]
+    assert _run_stock(db, _stock_fixture(n, price)) == "halted"
+    assert db.stored() == saved
+
+
+def test_daily_after_close_invocations_keep_original_instruction():
+    db = StockDB()
+    for n in (30, 31, 32):
+        doc = _stock_fixture(n)
+        doc["asOf"] = _SESSIONS[n] + "T18:00:00Z"
+        assert _run_stock(db, doc) == "recorded"
+    first, second, third = db.stored()["log"]
+    assert first["pending"] == second["pending"]
+    assert not second["fills"] and not second["benchmark"]
+    assert len(third["fills"]) == 5 and third["benchmark"]
+    assert all(f["decisionAt"] == first["decisionAt"] for f in third["fills"])
+    assert third["basketDecisionAt"] == first["decisionAt"]
+
+
+def test_empty_or_late_data_cannot_advance_a_funded_trial():
+    db = StockDB()
+    _run_stock(db, _stock_fixture())
+    _run_stock(db, _stock_fixture(31))
+    old = db.stored()
+    for row in ([], [{"lastTradeAt": _SESSIONS[31] + "T22:00:00Z"}]):
+        doc = _stock_fixture(32)
+        if row:
+            doc["listings"][0]["observations"][-1].update(row[0])
+        else:
+            doc["listings"][0]["observations"] = []
+        with pytest.raises(ValueError):
+            _run_stock(db, doc)
+        assert db.stored() == old
+
+
+def test_future_calendar_extension_requires_matching_overlap():
+    db = StockDB()
+    _run_stock(db, _stock_fixture(30))
+    doc = _stock_fixture(31)
+    doc["calendar"].update(id="xosl-extra", through="2027-02-02")
+    doc["calendar"]["sessions"].extend(["2027-02-01", "2027-02-02"])
+    assert _run_stock(db, doc) == "recorded"
+    doc["calendar"]["sessions"].remove("2027-02-01")
+    with pytest.raises(ValueError):
+        _run_stock(db, doc)
+
+
+@pytest.mark.parametrize("stamp,eligible", [
+    ("07:59:59Z", False), ("08:00:00Z", True), ("15:30:00Z", True),
+    ("15:30:00.000001Z", False), ("22:00:00Z", False),
+])
+def test_oslo_reviewed_session_window(stamp, eligible):
+    doc = _stock_fixture()
+    doc["listings"][0]["observations"][-1]["lastTradeAt"] = _SESSIONS[29] + "T" + stamp
+    if eligible:
+        assert _run_stock(StockDB(), doc) == "recorded"
+    else:
+        with pytest.raises(ValueError):
+            _run_stock(StockDB(), doc)
+
+
+def test_effective_decision_includes_service_clock_latency():
+    db = StockDB()
+    doc = _stock_fixture()
+    doc["asOf"] = _SESSIONS[30] + "T15:18:02Z"
+    clock = datetime.fromisoformat(_SESSIONS[30] + "T15:17:59+00:00")
+    _run_stock(db, doc, now=clock)
+    _run_stock(db, _stock_fixture(31))
+    assert not db.stored()["state"]["fills"]

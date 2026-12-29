@@ -21,6 +21,12 @@ Write your own. This one shows you where the pieces go.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+
 from ..risk import OrderIntent
 from ..strategy import Context
 
@@ -98,3 +104,291 @@ class Crossover:
                 )
 
         return intents
+
+
+# Private Oslo research. These are last eligible trades, not official or
+# adjusted closes. No FX, dividend income, brokerage or public export path.
+# There is no fallback to public quotes or to the crypto account.
+_OSLO = {
+    "ref:XOSL:EQNR": "NO0010096985",
+    "ref:XOSL:DNB": "NO0010161896",
+    "ref:XOSL:MOWI": "NO0003054108",
+    "ref:XOSL:TEL": "NO0010063308",
+    "ref:XOSL:ORK": "NO0003733800",
+}
+_INITIAL_NOK = 100_000
+_STOCK_SOURCE = "https://stock.internal/v1/xosl/paper"
+_KNOWN_CALENDAR = "cash-dec2026-jan2027-v3"
+_CLOSED = {"2026-12-24", "2026-12-25", "2026-12-31", "2027-01-01"}
+_FEED = {
+    "schemaVersion": 1, "source": "Euronext", "mic": "XOSL", "currency": "NOK",
+    "sourceWindow": "PREVIOUS_TRADING_DAY", "officialClose": False,
+    "classification": "observed_central_order_book_last_trade_not_official_close",
+    "publicPublicationAllowed": False, "commercialExportAllowed": False,
+}
+
+
+def _require(ok):
+    if not ok:
+        raise ValueError("Stock paper preflight refused")
+
+
+def _unique(pairs):
+    _require(len(pairs) == len(dict(pairs)))
+    return dict(pairs)
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _digest(value):
+    return hashlib.sha256(_json(value).encode()).hexdigest()
+
+
+def _date(value):
+    parsed = date.fromisoformat(value)
+    _require(parsed.isoformat() == value)
+    return parsed
+
+
+def _utc(value):
+    _require(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                          r"(?:\.[0-9]{1,6})?(?:Z|\+00:00)", value))
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _oslo_time(utc):
+    # Europe/Oslo, current EU rule. Avoid a timezone database dependency
+    # in the isolated runtime. Exchange holidays come from the reviewed feed.
+    def change(month):
+        end = datetime(utc.year, month, 31, 1, tzinfo=timezone.utc)
+        return end - timedelta(days=(end.weekday() + 1) % 7)
+    return utc + timedelta(hours=2 if change(3) <= utc < change(10) else 1)
+
+
+def _oslo_day(utc):
+    return _oslo_time(utc).date()
+
+
+def _sessions(calendar, today):
+    _require(set(calendar) == {"id", "from", "through", "sessions"})
+    start, end = _date(calendar["from"]), _date(calendar["through"])
+    _require(start < today <= end and (end-start).days <= 730)
+    _require(re.fullmatch("[a-z0-9-]{1,64}", calendar["id"]))
+    if calendar["id"] == _KNOWN_CALENDAR:
+        _require(str(start) == "2026-12-01" and str(end) == "2027-01-31")
+    # The private service alone supplies separately reviewed extensions.
+    days = calendar["sessions"]
+    _require(type(days) is list and days == sorted(set(days)))
+    for day in days:
+        d = _date(day)
+        _require(start <= d <= end and d.weekday() < 5)
+    published = set(days)
+    for i in range((end-start).days + 1):
+        d = start + timedelta(days=i)
+        if "2026-12-01" <= str(d) <= "2027-01-31":
+            _require((str(d) in published) == (d.weekday() < 5 and str(d) not in _CLOSED))
+    previous = [d for d in days if d < str(today)][-30:]
+    _require(previous and (today-_date(previous[-1])).days <= 7)
+    return previous
+
+
+def _read_projection(doc, now):
+    _require(set(doc) == set(_FEED) | {"grant", "asOf", "calendar", "listings"})
+    _require(all(type(doc[k]) is type(v) and doc[k] == v for k, v in _FEED.items()))
+    today = _oslo_day(now)
+    grant = doc["grant"]
+    _require(set(grant) == {"id", "validFrom", "validUntil", "privatePaper", "derivedRetention"})
+    _require(grant["id"] == "xosl-private-paper-v1" and grant["privatePaper"] is True
+             and grant["derivedRetention"] is True
+             and _date(grant["validFrom"]) <= today <= _date(grant["validUntil"]))
+    # A service stamp follows invocation. Never grant that latency allowance
+    # to the trade or its first verified acquisition.
+    as_of = _utc(doc["asOf"])
+    _require(now - timedelta(minutes=5) <= as_of <= now + timedelta(seconds=60)
+             and _oslo_day(as_of) == today)
+    window = _sessions(doc["calendar"], today)
+    histories, proofs = {}, {}
+    _require(type(doc["listings"]) is list and len(doc["listings"]) == len(_OSLO))
+    for item in doc["listings"]:
+        _require(set(item) == {"listingId", "isin", "observations"})
+        key, rows = item["listingId"], item["observations"]
+        _require(key in _OSLO and _OSLO[key] == item["isin"] and key not in histories)
+        _require(type(rows) is list and len(rows) <= len(window))
+        _require(not rows or [r["date"] for r in rows] == window[-len(rows):])
+        histories[key] = rows
+        for row in rows:
+            _require(set(row) == {"date", "lastTradePrice", "lastTradeAt", "observedAt",
+                                  "sourceSha256", "observedEligibleTrades"})
+            day, price, source = row["date"], row["lastTradePrice"], row["sourceSha256"]
+            _require(re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,12})?", price) and Decimal(price) > 0)
+            _require(type(row["observedEligibleTrades"]) is int and row["observedEligibleTrades"] > 0)
+            _require(re.fullmatch(r"[0-9a-f]{64}", source))
+            trade, seen = _utc(row["lastTradeAt"]), _utc(row["observedAt"])
+            clock = _oslo_time(trade).time()
+            # Regular XOSL cash session, including the closing auction.
+            _require((9, 0, 0, 0) <= (clock.hour, clock.minute, clock.second, clock.microsecond)
+                     <= (16, 30, 0, 0))
+            idx = window.index(day)
+            next_day = _date(window[idx+1]) if idx+1 < len(window) else today
+            _require(day == str(_oslo_day(trade)) and trade <= seen <= min(now, as_of)
+                     and _date(day) < _oslo_day(seen) <= next_day)
+            _require(proofs.setdefault(day, (source, seen)) == (source, seen))
+    _require(proofs and len({k for k, _ in proofs.values()}) == len(proofs))
+    return window, histories, doc["calendar"], max(now, as_of)
+
+
+def _paper_day(prior, histories, window, calendar, now):
+    session = window[-1]
+    counts = {s: len(rows) for s, rows in histories.items()}
+    # Store fingerprints rather than retaining 30 copies of the observations.
+    fingerprints = {s: {r["date"]: _digest(r) for r in rows} for s, rows in histories.items()}
+    if prior:
+        before = prior["calendar"]
+        start = max(before["from"], calendar["from"])
+        end = min(before["through"], calendar["through"])
+        _require(start <= prior["session"] <= end)
+        _require([d for d in before["sessions"] if start <= d <= end] ==
+                 [d for d in calendar["sessions"] if start <= d <= end])
+        last = prior["session"]
+        _require(now >= _utc(prior["decisionAt"]) and last in window[-2:])
+        if session == last:
+            _require(prior["proofs"] == fingerprints)
+            return None
+        for s, old in prior["proofs"].items():
+            _require(len(fingerprints[s]) >= len(old))
+            for day, digest in old.items():
+                if day >= window[0]:
+                    _require(fingerprints[s].get(day) == digest)
+    current = dict(mode="paper", currency="NOK", basis="unadjusted_last_trade",
+                   session=session, decisionAt=now.isoformat(), readiness=counts,
+                   calendar=calendar, proofs=fingerprints, signals={}, fills=[], pending={},
+                   cash=_INITIAL_NOK, cashBenchmark=_INITIAL_NOK, equity=_INITIAL_NOK,
+                   holdings={}, benchmark=None, halted=False, costs=0)
+    # No corporate-action feed. Quarantine large unexplained jumps instead
+    # of treating a possible split as profit or an entry/exit signal.
+    for rows in histories.values():
+        values = [Decimal(r["lastTradePrice"]) for r in rows]
+        _require(all(abs(b-a) < a * Decimal(".25") for a, b in zip(values, values[1:])))
+
+    if min(counts.values()) < 30:
+        return current
+    prices = {s: Decimal(rows[-1]["lastTradePrice"]) for s, rows in histories.items()}
+    pending = prior.get("pending", {})
+    holdings = dict(prior.get("holdings", {}))
+    cash = Decimal(str(prior.get("cash", _INITIAL_NOK)))
+    costs = Decimal(str(prior.get("costs", 0)))
+    benchmark = prior.get("benchmark")
+    current["basketDecisionAt"] = current["decisionAt"]
+    ready_before = bool(prior.get("signals"))
+    if ready_before:
+        # Settlement cannot use an already-observed or same-session trade.
+        # A late first decision holds over to the next eligible mark.
+        current["basketDecisionAt"] = prior["basketDecisionAt"]
+        when = _utc(current["basketDecisionAt"])
+        if not benchmark and all(_utc(histories[s][-1]["lastTradeAt"]) > when for s in _OSLO):
+            benchmark = _benchmark_start(prices)
+        for s, order in pending.items():
+            if not benchmark or _utc(histories[s][-1]["lastTradeAt"]) <= _utc(order["decisionAt"]):
+                current["pending"][s] = order
+                continue
+            qty = order["quantity"]
+            buying = order["side"] == "buy"
+            raw = prices[s] * qty
+            slip = raw * Decimal(".001")
+            gross = raw + slip if buying else raw - slip
+            fee = gross * Decimal(".001")
+            if buying:
+                _require(s not in holdings and gross + fee <= min(cash, Decimal(10_000)))
+                holdings[s] = qty
+                cash -= gross + fee
+            else:
+                _require(holdings.pop(s) == qty)
+                cash += gross - fee
+            costs += slip + fee
+            current["fills"].append(dict(listingId=s,
+                                         tradeAt=histories[s][-1]["lastTradeAt"],
+                                         fee=float(fee), slippage=float(slip), **order))
+
+    equity = cash + sum(q * prices[s] for s, q in holdings.items())
+    if benchmark:
+        benchmark["equity"] = float(Decimal(str(benchmark["cash"])) + sum(
+            q * prices[s] for s, q in benchmark["holdings"].items()))
+    current.update(cash=float(cash), equity=float(equity), costs=float(costs),
+                   holdings=holdings, benchmark=benchmark)
+    peak = max(prior.get("peak", _INITIAL_NOK), current["equity"])
+    current["peak"] = peak
+    # Loss stop on the simulated account, including unrealised losses.
+    current["halted"] = current["equity"] <= peak * .95
+    if current["halted"]:
+        current["pending"].clear()
+    else:
+        for s in _OSLO:
+            if s in current["pending"]:
+                current["signals"][s] = "hold"
+                continue
+            values = [Decimal(r["lastTradePrice"]) for r in histories[s]]
+            fast = sum(values[-10:]) * 3
+            slow = sum(values)
+            held = holdings.get(s, 0)
+            qty = held if held else int(cash * Decimal(".02") / prices[s])
+            action = "hold"
+            if qty and fast > slow and not held:
+                action = "buy"
+            elif fast < slow and held:
+                action = "sell"
+            current["signals"][s] = action
+            if action != "hold":
+                current["pending"][s] = {"side": action, "quantity": qty,
+                                         "decisionAt": current["decisionAt"]}
+    return current
+
+
+def _benchmark_start(prices):
+    # Equal NOK allocations, whole shares and identical adverse costs.
+    cash = Decimal(_INITIAL_NOK)
+    unit = {s: p * Decimal("1.001") ** 2 for s, p in prices.items()}
+    holdings = {s: int(cash / len(prices) / p) for s, p in unit.items()}
+    cash -= sum(holdings[s] * unit[s] for s in prices)
+    return {"cash": float(cash), "holdings": holdings}
+
+
+async def advance_stock_trial(db, now, fetch):
+    """One private D1 CAS. Provision stock_trial(id=1, envelope='{}') separately.
+
+    The caller must supply the dedicated STOCK_SOURCE service and STOCK_DB.
+    Receipts remain private. Only a status string leaves this function.
+    """
+    try:
+        _require(now.tzinfo == timezone.utc and db is not None and callable(fetch))
+        raw = await db.prepare("SELECT envelope FROM stock_trial WHERE id=1").first("envelope")
+        _require(isinstance(raw, str) and len(raw) <= 850_000)
+        data = json.loads(raw, object_pairs_hook=_unique)
+        if raw == "{}":
+            prior, log = {}, []
+        else:
+            prior, log = data["state"], data["log"]
+            _require(data["version"] == 1 and _digest([prior, log]) == data["digest"]
+                     and log and log[-1]["session"] == prior["session"])
+            if prior["halted"]:
+                return "halted"
+
+        response = await fetch(_STOCK_SOURCE, redirect="error")
+        _require(response.status == 200 and not getattr(response, "redirected", False))
+        body = await response.text()
+        _require(isinstance(body, str) and len(body) <= 120_000)
+        window, histories, calendar, decision = _read_projection(json.loads(body, object_pairs_hook=_unique), now)
+        state = _paper_day(prior, histories, window, calendar, decision)
+        if state is None:
+            return "duplicate"
+        log.append({k: v for k, v in state.items() if k not in ("proofs", "calendar")})
+        saved = _json(dict(version=1, state=state, log=log, digest=_digest([state, log])))
+        _require(len(saved) <= 850_000)
+        result = await db.prepare(
+            "UPDATE stock_trial SET envelope=? WHERE id=1 AND envelope=?"
+        ).bind(saved, raw).run()
+        _require(result.meta.changes == 1)
+        return "halted" if state["halted"] else "recorded"
+    except Exception:
+        raise ValueError("Stock paper trial unavailable") from None

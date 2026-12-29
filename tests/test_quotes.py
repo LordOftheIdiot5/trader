@@ -361,3 +361,84 @@ def test_ambiguous_alchemy_response():
     batch[-1]["prices"] *= 2
     with pytest.raises(ValueError):
         _validated(batch)
+
+def test_private_minute_worker_durable_and_budgeted(tmp_path):
+    import asyncio
+    import json
+    import sqlite3
+    import subprocess
+    import sys
+    from datetime import datetime, timezone, timedelta
+    from types import SimpleNamespace
+    from scripts.run import intraday_worker
+    from trader.adapters.quotes import INTRADAY_SCHEMA, intraday_tick
+    from trader.strategy import intraday_report
+
+    db = sqlite3.connect(":memory:")
+    db.execute(INTRADAY_SCHEMA)
+    db.execute("INSERT INTO intraday(id,mode) VALUES (1,'check')")
+
+    class Statement:
+        def __init__(self, sql):
+            self.sql = sql
+            self.args = ()
+
+        def bind(self, *args):
+            self.args = args
+            return self
+
+        async def first(self, key):
+            row = db.execute(self.sql, self.args).fetchone()
+            return row[0] if row else None
+
+        async def run(self):
+            return SimpleNamespace(meta=SimpleNamespace(changes=db.execute(self.sql, self.args).rowcount))
+
+    t = datetime(2026, 12, 29, 8, 0, 2, tzinfo=timezone.utc)
+    calls = []
+    kind = "check"
+
+    async def fetch(url, redirect):
+        assert url == "https://prices.internal/v1/marks" and redirect == "error"
+        calls.append(t)
+        async def body():
+            if kind == "timeout":
+                raise asyncio.TimeoutError()
+            if kind == "check":
+                return json.dumps(dict(status="fresh", ageSeconds=dict(BTC=1, ETH=2, SOL=3, XRP=1),
+                                       at=t.isoformat()))
+            data = _paper_batch()
+            for row in data:
+                row["prices"][0]["lastUpdatedAt"] = (t-timedelta(seconds=122 if kind=="old" else 1)).isoformat()
+            return json.dumps({"data": data})
+        return SimpleNamespace(status=429 if kind=="limit" else 200, redirected=False, text=body)
+    env = SimpleNamespace(INTRADAY_DB=SimpleNamespace(prepare=Statement), PRICES=SimpleNamespace(fetch=fetch))
+    def run():
+        return asyncio.run(intraday_tick(env, lambda: t))
+    def saved():
+        return json.loads(db.execute("SELECT checkpoint FROM intraday").fetchone()[0])
+
+    for _ in range(3):
+        assert run() == "checked"
+        assert run() == "idle"
+        t += timedelta(minutes=1)
+    assert run() == "idle" and len(calls)==3 and saved() is None
+    db.execute("UPDATE intraday SET mode='paper'")
+    kind = "paper"
+    for _ in range(3):
+        assert run() == "recorded"
+        assert run() == "idle"
+        assert intraday_report(saved())["as_of"] == t.isoformat()
+        t += timedelta(minutes=1)
+    prior = saved()
+    for kind in ("old","timeout","limit"):
+        assert run() == ("blocked" if kind=="limit" else "unavailable")
+        assert saved() == prior
+        t += timedelta(minutes=1)
+    assert run() == "idle" and len(calls)==9
+    dest = tmp_path/"private"
+    assert intraday_worker([str(dest)]) == 0
+    assert not (dest/"trader"/"adapters"/"alpaca.py").exists()
+    assert "Yahoo" not in (dest/"trader"/"adapters"/"quotes.py").read_text(encoding="utf-8")
+    subprocess.run([sys.executable,"-B","-c","from trader.adapters.quotes import intraday_tick; "
+                    "from trader.strategy import intraday_step"],cwd=dest,check=True)

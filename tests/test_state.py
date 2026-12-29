@@ -266,6 +266,8 @@ def test_owner_crypto_pending_then_filled(tmp_path):
     db, now = _private_trial(tmp_path)
     result = _owner(now, db, enabled="0")
     assert result["stocks"] == {"status": "inactive", "currency": "NOK"}
+    # The separate intraday service never shares the daily report or its storage.
+    assert set(result) == {"crypto", "stocks"}
     first = result["crypto"]
     assert first["status"] == "active" and first["sessions"] == 1
     assert first["currency"] == "USD" and first["cash"] == first["start"] == 100000

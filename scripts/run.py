@@ -117,6 +117,72 @@ def _research_modules(repo):
         yield name, data.encode()
 
 
+
+def intraday_worker(argv):
+    """Export the isolated service only. No broker, daily DB, or public handler."""
+    import ast
+    parser = argparse.ArgumentParser(prog="run.py intraday-worker", allow_abbrev=False)
+    parser.add_argument("destination", type=Path)
+    repo = Path(__file__).resolve().parent.parent
+    dest = parser.parse_args(argv).destination.resolve()
+    if dest == repo or repo in dest.parents:
+        parser.error("Use a new directory outside this repository")
+    sources = {}
+    for name in ("trader/__init__.py", "trader/risk.py", "trader/strategy.py",
+                 "trader/adapters/__init__.py", "trader/adapters/base.py",
+                 "trader/adapters/paper.py", "trader/adapters/quotes.py"):
+        path = repo/name
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError("Expected regular module")
+        code = path.read_bytes()
+        if name.endswith("/quotes.py"):
+            allowed = {"_alchemy_marks", "intraday_tick"}
+            parts = [n for n in ast.parse(code).body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and n.name in allowed]
+            if len(parts) != 2 or {n.name for n in parts} != allowed:
+                raise ValueError("Unexpected quote module")
+            code = ("import json\n" + "\n".join(ast.unparse(n) for n in parts)).encode()
+        sources[name] = code
+    sources["worker.py"] = b"""import json
+from datetime import datetime, timezone
+from workers import WorkerEntrypoint, Response
+from trader.adapters.quotes import intraday_tick
+from trader.strategy import intraday_report
+
+
+class Default(WorkerEntrypoint):
+    async def scheduled(self, controller, *args):
+        result = await intraday_tick(self.env, lambda: datetime.now(timezone.utc))
+        if result not in ('recorded', 'idle', 'checked'):
+            raise RuntimeError("Paper observations unavailable")
+
+    async def fetch(self, request):
+        headers = {"Cache-Control":"private, no-store", "Content-Type":"application/json"}
+        if request.method != "GET" or request.url != "https://intraday.internal/report":
+            return Response("{}", status=404, headers=headers)
+        try:
+            sql = "SELECT checkpoint FROM intraday WHERE id=1 AND mode='paper' AND status='recorded'"
+            raw = await self.env.INTRADAY_DB.prepare(sql).first("checkpoint")
+            report = intraday_report(json.loads(raw))
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(report["as_of"])
+            if 0 <= age.total_seconds() <= 300:
+                return Response(json.dumps(report, allow_nan=False), headers=headers)
+        except Exception:
+            pass
+        return Response("{}", status=503, headers=headers)
+"""
+    for name, code in sources.items():
+        compile(code, name, "exec")
+    dest.mkdir(mode=0o700, exist_ok=False)
+    for name, code in sources.items():
+        (dest/name).parent.mkdir(parents=True, exist_ok=True)
+        (dest/name).write_bytes(code)
+    return 0
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["intraday-worker"]:
+    raise SystemExit(intraday_worker(sys.argv[2:]))
+
 def paper_worker(argv):
     """Create a fresh source directory offline. No cloud access or live adapters."""
     parser = argparse.ArgumentParser(prog="run.py paper-worker", allow_abbrev=False)
@@ -275,11 +341,132 @@ function research(b,c) {
        (test.insufficient_history?'Short sample. ':'')+'Research only. No automatic strategy changes.</p>';
   } catch {return absent}
 }
-function body(b,c) {
+// Only the private binding can supply an intraday projection. Never display raw service errors.
+function fields(record,names) {
+  check(record && typeof record==="object" && !Array.isArray(record) &&
+    Object.keys(record).length===names.length && names.every(k=>Object.hasOwn(record,k)));
+}
+function instant(value) {
+  utcStamp(value);
+  const micros=Date.parse(value)*1000+Number((value.split(".")[1]?.match(/^\d+/)?.[0]||"").padEnd(6,"0").slice(3));
+  check(Number.isSafeInteger(micros));
+  return micros;
+}
+const minute=60000000;
+function intradayBook(b,interval,at) {
+  fields(b,["interval_minutes","rule","cash","equity","holdings","pending","outcomes","readiness",
+    "halted","reason","total_fills","total_fees","total_slippage"]);
+  const fast=interval===15, target=fast?30:21;
+  check(b.interval_minutes===interval && b.rule===(fast?"sma_10_30":"momentum_20"));
+  fields(b.readiness,symbols.USD);
+  check(Object.values(b.readiness).every(n=>Number.isInteger(n)&&n>=0&&n<=30));
+  const ready=symbols.USD.filter(s=>b.readiness[s]>=target).length;
+  check(b.holdings && typeof b.holdings==="object" && !Array.isArray(b.holdings));
+  const held=Object.keys(b.holdings);
+  check(held.every(s=>symbols.USD.includes(s) && amount(b.holdings[s])>0));
+  check(amount(b.equity)>=amount(b.cash) && b.equity<1e15 && (held.length>0 || b.equity===b.cash));
+  check(typeof b.halted==="boolean" && (b.halted?["5% peak drawdown","Daily loss limit"].includes(b.reason):b.reason===null));
+  check(Array.isArray(b.pending) && b.pending.length<=(b.halted?0:4) && Array.isArray(b.outcomes) && b.outcomes.length<=20);
+  check(Number.isSafeInteger(b.total_fills) && b.total_fills>=0);
+  const ids=new Set(), orders=["id","symbol","side","quantity","decision_at","expires_at"];
+  const pending=new Set();
+  let fills=0,fees=0,slip=0;
+  function ticket(o,open) {
+    const filled=!open && o.status==="filled";
+    const reason=!open && ["rejected","halted"].includes(o.status);
+    fields(o,open?orders:[...orders,"status","resolved_at",
+      ...(filled?["observed_at","price","fee","slippage"]:reason?["reason"]:[])]);
+    const decision=instant(o.decision_at),expiry=instant(o.expires_at);
+    check(symbols.USD.includes(o.symbol) && ["buy","sell"].includes(o.side) && amount(o.quantity)>0);
+    check(decision<=at && expiry===decision+5*minute && typeof o.id==="string");
+    check(o.id.startsWith(b.rule+":"+o.symbol+":")&&!ids.has(o.id));
+    ids.add(o.id);
+    const label=(o.side==="buy"?"Buy ":"Sell ")+o.symbol.split("/")[0];
+    const units=o.quantity.toLocaleString("en-US",{maximumFractionDigits:8});
+    if(open){
+      check(!pending.has(o.symbol) && b.readiness[o.symbol]>=target && expiry>at);
+      pending.add(o.symbol);
+      return [label+" · "+units,utcStamp(o.decision_at),utcStamp(o.expires_at)];
+    }
+    const resolved=instant(o.resolved_at);
+    check(decision<=resolved && resolved<=at && (o.status==="expired"?resolved>=expiry:resolved<expiry));
+    if(filled){
+      check(decision<instant(o.observed_at) && instant(o.observed_at)<=resolved && amount(o.price)>0);
+      fills++; fees+=amount(o.fee); slip+=amount(o.slippage);
+    } else if(reason) {
+      check(o.status==="rejected"?o.reason==="Risk limit":["5% peak drawdown","Daily loss limit"].includes(o.reason));
+    } else check(o.status==="expired");
+    return [label+" · "+units,utcStamp(o.resolved_at),filled?
+      "Filled at $"+cash(o.price)+" · Fee $"+cash(o.fee):reason?o.reason:"Expired"];
+  }
+  const waiting=b.pending.map(o=>ticket(o,true));
+  const recent=b.outcomes.map(o=>ticket(o,false)).reverse();
+  check(fills<=b.total_fills && fees<=amount(b.total_fees)+1e-7 && slip<=amount(b.total_slippage)+1e-7);
+  const title=fast?"15 min":"Hourly";
+  const state=b.halted?"Risk stop":ready===4?"Tracking":ready?"Partially ready":"Building history";
+  const badge=title+" · "+state;
+  const activity=b.halted?b.reason+". Orders stopped.":waiting.length?
+    "Waiting for a fresh quote after the decision. Orders expire after five minutes.":
+    ready<4?"Each asset needs "+target+" completed bars before a signal.":"Waiting for the next signal.";
+  const show=b.total_fills>0;
+  const html=`<article><h3>${title} · ${fast?"10/30 trend":"20-bar momentum"}</h3>
+    <span class="badge">${state}</span>
+    <div class="brief${b.halted?" warning":""}">${activity}</div>
+    ${show?'<div class="value">'+cash(b.equity)+' <small>USD</small></div><strong>'+
+      pct((b.equity/100000-1)*100)+'</strong> net since start':'<p>No simulated fills yet.</p>'}
+    <dl class="focus">${metric("Fills",b.total_fills)}${metric("Fees · USD",cash(b.total_fees))}
+      ${metric("Slippage · USD",cash(b.total_slippage))}</dl>
+    ${waiting.length?table(["Pending","Decision","Expires"],waiting):""}
+    <details${ready<4?" open":""}><summary>Ready · ${ready} of 4 assets</summary>
+      ${table(["Asset","Completed bars","Held"],symbols.USD.map(s=>[s.split("/")[0],
+        Math.min(target,b.readiness[s])+" / "+target,(b.holdings[s]??0).toLocaleString("en-US",{maximumFractionDigits:8})]))}</details>
+    ${recent.length?'<h4>Recent orders · newest first</h4>'+table(["Order","Resolved","Outcome"],recent):""}
+    </article>`;
+  return {html,badge};
+}
+function intradayView(data) {
+  fields(data,["version","mode","currency","as_of","observed","books"]);
+  check(data.version===1 && data.mode==="paper" && data.currency==="USD" && Array.isArray(data.books) && data.books.length===2);
+  const at=instant(data.as_of),age=Date.now()*1000-at;
+  fields(data.observed,symbols.USD);
+  const lags=Object.values(data.observed).map(t=>at-instant(t));
+  check(lags.every(dt=>dt>=0&&dt<=2*minute) && age>=0);
+  if(age>5*minute) return noIntraday("Data overdue");
+  const views=[intradayBook(data.books[0],15,at),intradayBook(data.books[1],60,at)];
+  return {verified:true,badges:views.map(x=>x.badge),
+    html:`<p class="note">Updated ${utcStamp(data.as_of)} · Oldest quote ${Math.ceil(Math.max(...lags)/1e6)}s before update.
+      Independent simulations start with 100,000 USD each. Quoted prices are estimates.</p>
+      <div class="grid">${views.map(x=>x.html).join("")}</div>`};
+}
+function noIntraday(status){
+  return {verified:false,badges:["15 min","Hourly"].map(s=>s+" · "+status),
+    html:'<p class="note">'+status+'. Waiting for verified intraday prices and results.</p>'};
+}
+async function readIntraday(service) {
+  if (!service) return noIntraday("Not connected");
+  const controller=new AbortController();
+  let timer;
+  const load=async()=>{
+    const r=await service.fetch("https://intraday.internal/report",
+      {method:"GET",redirect:"error",signal:controller.signal});
+    check(r.status===200 && !r.redirected && /^application\/json(?:;|$)/i.test(r.headers.get("content-type")));
+    const text=await r.text();
+    check(text.length<=65536);
+    return intradayView(JSON.parse(text));
+  };
+  try {
+    return await Promise.race([load(),new Promise((_,reject)=>{
+      timer=setTimeout(()=>{controller.abort();reject(Error())},1000);
+    })]);
+  } catch {return noIntraday("Report unavailable")}
+  finally {clearTimeout(timer)}
+}
+
+function body(b,c,fast) {
   check(b?.currency===c && statusNames.has(b.status));
   const status=`<span class="badge">${c==="USD"?"Daily · ":""}${statusNames.get(b.status)}</span>`;
   const badge=c==="USD"?'<div class="cadence">'+status+
-    '<span>Hourly · Not connected</span><span>15 min · Not connected</span></div>':status;
+    fast.badges.map(label=>'<span>'+label+'</span>').join("")+'</div>':status;
   const symbol=s=>{check(symbols[c].includes(s)); return s.split("/")[0]};
   const qty=q=>amount(q).toLocaleString("en-US",{maximumFractionDigits:8});
   const side=s=>{check(s==="buy"||s==="sell");return s==="buy"?"Buy":"Sell"};
@@ -358,19 +545,20 @@ function body(b,c) {
     <h3>Signals and positions</h3>${table(["Asset","Decision","Held"],signals,"Signals stopped.")}
     <p class="note">${rule}. New entries target 2% of cash. Orders wait for a later eligible price.</p>`;
 }
-function book(name,b,c) {
+function book(name,b,c,fast) {
   let content;
-  try {content=body(b,c)+research(b,c)} catch {content='<p class="empty">Report failed verification.</p>'}
+  try {content=body(b,c,fast)+research(b,c)} catch {content='<p class="empty">Report failed verification.</p>'}
   return `<article id="${c}"><h2>${name} <small>${c}</small></h2>${content}</article>`;
 }
-function page(data) {
+function page(data,fast) {
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Private paper desk · Nordl Trader</title><style>${css}</style>
   <header><b>NORDL <small>TRADER</small></b><a href="https://trader.nordl.dev/">Public lab</a>
   <a href="/cdn-cgi/access/logout">Sign out</a></header><main>
   <small>OWNER ONLY · SIMULATION</small><h1>Paper portfolios</h1>
-  <nav><a href="#USD">Crypto</a><a href="#NOK">Oslo stocks</a><a href="/">Refresh</a></nav>
-  <div class="grid">${book("Crypto",data.crypto,"USD")}${book("Oslo stocks",data.stocks,"NOK")}</div>
+  <nav><a href="#fast">Intraday crypto</a><a href="#USD">Daily crypto</a><a href="#NOK">Oslo stocks</a><a href="/">Refresh</a></nav>
+  <section id="fast"><h2>Intraday crypto</h2>${fast.html}</section>
+  <div class="grid">${book("Crypto",data.crypto,"USD",fast)}${book("Oslo stocks",data.stocks,"NOK",fast)}</div>
   <p class="note">Independent portfolios · No currency conversion or real orders. Short trials cannot establish an advantage. Basket returns begin at the first eligible market observation after the initial decision.</p>
   </main></html>`;
 }
@@ -389,11 +577,15 @@ export default {
       const user=await ctx.access.getIdentity();
       if(user?.email!==env.OWNER_EMAIL) return reply("Access required",403);
     } catch { return reply("Access required",403) }
-    try {
+    const daily=async()=>{
       const report=await env.REPORT.fetch("https://report.internal/books",{redirect:"error"});
       if(report.status!==200||report.redirected) throw Error();
-      return reply(page(await report.json()));
-    } catch {return reply("Private report unavailable",503)}
+      return await report.json();
+    };
+    const [data,fast]=await Promise.all([daily().catch(()=>null),readIntraday(env.INTRADAY)]);
+    if (!data && !fast.verified) return reply("Private report unavailable",503);
+    return reply(page(data??{crypto:{status:"unavailable",currency:"USD"},
+      stocks:{status:"unavailable",currency:"NOK"}},fast));
   }
 };
 """
@@ -418,6 +610,10 @@ h2{font-size:26px;margin-bottom:14px}
 h3{font-size:18px;margin:28px 0 10px}
 nav{margin:12px 0 16px;gap:1.4rem}
 nav a:last-child{margin-left:auto;color:var(--mint)}
+#fast{margin:24px 0}
+#fast h3{margin-top:0;font-size:22px}
+#fast th,#fast td{width:33%}
+#fast td{vertical-align:top}
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:18px}
 article{border-radius:18px;background:var(--panel);border:1px solid var(--line);
 padding:clamp(14px,2.3vw,32px);min-width:0;overflow-wrap:anywhere;scroll-margin:12px}

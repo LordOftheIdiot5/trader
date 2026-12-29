@@ -253,6 +253,70 @@ def _run_stock(db, doc, *, now=None, status=200, redirected=False, text=None):
     return asyncio.run(advance_stock_trial(db, clock, fetch))
 
 
+@pytest.mark.parametrize("status, count", [(503, 1), (502, 2)])
+def test_oslo_retry_independent_of_crypto_failure(monkeypatch, status, count):
+    from trader import benchmark
+    doc = _stock_fixture()
+    db = StockDB()
+    now = datetime.fromisoformat(doc["asOf"].replace("Z", "+00:00"))
+    calls = []
+
+    async def clock():
+        return now + timedelta(seconds=2)
+
+    async def fetch(url, *, redirect):
+        calls.append(url)
+        assert url == "https://stock.internal/v1/xosl/paper" and redirect == "error"
+
+        async def body():
+            return json.dumps(doc)
+        return SimpleNamespace(status=status if len(calls) == 1 else 200, text=body)
+
+    monkeypatch.setattr(benchmark, "_retry_time", clock)
+    env = SimpleNamespace(STOCK_DB=db, STOCK_ENABLED="1", STOCK_SOURCE=SimpleNamespace(fetch=fetch))
+    with pytest.raises(RuntimeError, match="crypto") as stopped:
+        asyncio.run(benchmark.scheduled_paper(env, now, None))
+    assert len(calls) == count
+    if count == 2:
+        assert "stocks" not in str(stopped.value)
+        assert len(db.stored()["log"]) == 1
+    else:
+        assert "stocks" in str(stopped.value)
+        assert not db.stored()
+
+
+def test_oslo_true_gap_preserves_pending_orders():
+    from trader.benchmark import PaperGap
+    db = StockDB()
+    assert _run_stock(db, _stock_fixture(30)) == "recorded"
+    before = db.stored()
+    assert before["state"]["pending"]
+    with pytest.raises(PaperGap, match=_SESSIONS[30]):
+        _run_stock(db, _stock_fixture(32))
+    assert db.stored() == before
+
+
+async def _late_stock_clock():
+    return datetime(2027, 1, 18, 23, 0, 1, tzinfo=timezone.utc)
+
+
+def test_oslo_retry_cannot_cross_local_midnight(monkeypatch):
+    from trader import benchmark
+    db = StockDB()
+    calls = []
+
+    async def unavailable(url, **kwargs):
+        calls.append(url)
+        raise TimeoutError()
+
+    monkeypatch.setattr(benchmark, "_retry_time", _late_stock_clock)
+    env = SimpleNamespace(STOCK_DB=db, STOCK_ENABLED="1", STOCK_SOURCE=SimpleNamespace(fetch=unavailable))
+    now = datetime(2027, 1, 18, 22, 59, 59, tzinfo=timezone.utc)
+    with pytest.raises(RuntimeError, match="stocks"):
+        asyncio.run(benchmark.scheduled_paper(env, now, None))
+    assert len(calls) == 1 and not db.stored()
+
+
 def test_oslo_first_decision_and_next_mark_costs():
     db = StockDB()
     partial = _stock_fixture()

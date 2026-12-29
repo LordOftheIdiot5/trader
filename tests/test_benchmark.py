@@ -672,6 +672,102 @@ def test_cloud_seed_export_refuses_local_pause_or_corruption(tmp_path):
         export_paper_seed(path)
 
 
+@pytest.mark.parametrize("failure", [502, 503, 504, "timeout"])
+def test_private_retry_checks_same_day_and_persists_once(cloud_trial, monkeypatch, failure):
+    import asyncio
+    from types import SimpleNamespace
+    from trader import benchmark
+
+    doc, now = _snapshot(31)
+    retry = now + timedelta(seconds=2)
+    cloud_trial.unpause()
+    calls = []
+
+    async def clock():
+        return retry
+
+    async def source(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            if failure == "timeout":
+                raise TimeoutError("private observation")
+            return await _local_feed(doc, failure)(url, **kwargs)
+        return await _local_feed(doc)(url, **kwargs)
+
+    monkeypatch.setattr(benchmark, "_retry_time", clock)
+    env = SimpleNamespace(TRIAL_DB=cloud_trial)
+    asyncio.run(benchmark.scheduled_paper(env, now, source))
+    assert len(calls) == 2
+    assert cloud_trial.receipt()["savedUTC"] == retry.isoformat()
+    assert len(cloud_trial.receipt()["fills"]) == 1
+    before = cloud_trial.state()
+    asyncio.run(benchmark.scheduled_paper(env, retry, source))
+    assert cloud_trial.state() == before
+
+
+@pytest.mark.parametrize("case, attempts", [
+    ("exhausted", 2), ("date", 1), ("backwards", 1), ("paused", 1),
+    ("redirect", 1), ("rate", 1), ("delay", 1), ("denied", 1),
+    ("malformed", 1), ("stale", 1), ("error", 1), ("missing", 0),
+])
+def test_private_retry_limits_and_redaction(cloud_trial, monkeypatch, case, attempts):
+    import asyncio
+    from types import SimpleNamespace
+    from trader import benchmark
+
+    doc, now = _snapshot(32 if case == "missing" else 31)
+    cloud_trial.unpause()
+    before = cloud_trial.state()
+    calls = []
+
+    async def clock():
+        if case == "paused":
+            cloud_trial.db.execute("UPDATE paper_trial SET paused=1")
+        return now + timedelta(seconds={"date": 86400, "backwards": -1}.get(case, 2))
+
+    async def source(url, **kwargs):
+        calls.append(url)
+        if case == "error":
+            raise RuntimeError("sensitive")
+        if case == "stale":
+            return await _local_feed(_snapshot(30)[0])(url, **kwargs)
+        if case == "malformed":
+            return await _local_feed("sensitive")(url, **kwargs)
+        status = {"rate": 429, "denied": 403}.get(case, 503)
+        response = await _local_feed(doc, status, case == "redirect")(url, **kwargs)
+        if case == "delay":
+            response.headers = {"Retry-After": "120"}
+        return response
+
+    monkeypatch.setattr(benchmark, "_retry_time", clock)
+    with pytest.raises(RuntimeError, match="crypto") as refused:
+        asyncio.run(benchmark.scheduled_paper(SimpleNamespace(TRIAL_DB=cloud_trial), now, source))
+    assert "sensitive" not in str(refused.value)
+    if case == "missing":
+        assert "2026-01-31" in str(refused.value)
+    assert len(calls) == attempts
+    assert cloud_trial.state()[:2] == before[:2]
+
+
+def test_scheduler_does_not_retry_uncertain_writes(cloud_trial):
+    import asyncio
+    from types import SimpleNamespace
+    from trader import benchmark
+
+    doc, now = _snapshot(31)
+    cloud_trial.unpause()
+    cloud_trial.lose_response = True
+    calls = []
+
+    async def source(url, **opts):
+        calls.append(url)
+        return await _local_feed(doc)(url, **opts)
+
+    with pytest.raises(RuntimeError, match="crypto"):
+        asyncio.run(benchmark.scheduled_paper(SimpleNamespace(TRIAL_DB=cloud_trial), now, source))
+    assert len(calls) == 1 and len(cloud_trial.receipt()["fills"]) == 1
+
+
 def test_stock_hook_is_independent_and_only_uses_service(cloud_trial, monkeypatch):
     import asyncio
     from types import SimpleNamespace

@@ -571,17 +571,73 @@ async def _load_cloud_trial(db):
     return seed, ledger, warm, days
 
 
+class PaperGap(ValueError):
+    """The next eligible decision window has already passed."""
+
+    def __init__(self, missed):
+        self.missed = missed
+        super().__init__("Missed session " + missed.isoformat())
+
+
+class TemporaryPaperSource(ValueError):
+    """Only a read failed. There has been no attempt to write the ledger."""
+
+
+async def read_paper_feed(fetch, url, limit, *, stock=False):
+    import asyncio
+
+    async def read():
+        response = await fetch(url, redirect="error")
+        if getattr(response, "redirected", False):
+            raise ValueError("Redirect refused")
+        # The private stock adapter uses 503 for policy and receipt refusals.
+        temporary = (408, 502, 504) if stock else (408, 502, 503, 504)
+        headers = getattr(response, "headers", None)
+        if response.status in temporary and (headers is None or headers.get("Retry-After") is None):
+            raise TemporaryPaperSource("Feed unavailable")
+        if response.status != 200:
+            raise ValueError("Feed unavailable")
+        body = await response.text()
+        if not isinstance(body, str) or len(body) > limit:
+            raise ValueError("Invalid feed size")
+        return body
+
+    try:
+        return await asyncio.wait_for(read(), timeout=15)
+    except TimeoutError:
+        raise TemporaryPaperSource("Read timed out") from None
+
+
+async def _retry_time():
+    import asyncio
+
+    await asyncio.sleep(2)
+    return datetime.now(timezone.utc)
+
+
+async def _market_attempt(advance, db, now, fetch, session_day):
+    try:
+        return await advance(db, now, fetch)
+    except TemporaryPaperSource:
+        again = await _retry_time()
+        if (not _utc(again) or again < now or again.date() != now.date()
+                or session_day(again) != session_day(now)):
+            raise
+        # Reload the ledger to honor intervening pauses and completed writes.
+        return await advance(db, again, fetch)
+
+
 async def advance_cloud_trial(db, now, fetch):
     """Only the fixed public daily snapshot is allowed. One commit per UTC day."""
     if not _utc(now):
         raise ValueError("Expected UTC clock")
     seed, ledger, warm, days = await _load_cloud_trial(db)
-    response = await fetch(_DAILY_URL, redirect="error")
-    if response.status != 200 or getattr(response, "redirected", False):
-        raise ValueError("Daily snapshot unavailable")
-    text = await response.text()
-    if len(text) > 8_000_000:
-        raise ValueError("Daily snapshot too large")
+    from datetime import date, timedelta
+
+    next_day = date.fromisoformat(days[-1][0]) + timedelta(days=1)
+    if next_day < now.date() - timedelta(days=1):
+        raise PaperGap(next_day)
+    text = await read_paper_feed(fetch, _DAILY_URL, 8_000_000)
     doc = json.loads(text, object_pairs_hook=_unique_trial_fields)
     marks, window = _daily_closes(doc, now.date())
     receipt, entry = _trial_transition(warm, days, marks, window[-1], now, _TrialPause())
@@ -611,19 +667,25 @@ async def scheduled_paper(env, now, fetch):
     """No public handler. Each trial fails independently, without logging positions."""
     failed = []
     try:
-        if await advance_cloud_trial(env.TRIAL_DB, now, fetch) == "halted":
+        result = await _market_attempt(advance_cloud_trial, env.TRIAL_DB, now, fetch, datetime.date)
+        if result == "halted":
             failed.append("crypto")
+    except PaperGap as gap:
+        failed.append("crypto missed " + gap.missed.isoformat())
     except Exception:
         failed.append("crypto")
     if getattr(env, "STOCK_ENABLED", None) == "1":
         try:
-            from .strategies.crossover import advance_stock_trial
+            from .strategies.crossover import advance_stock_trial, _oslo_day
             source = getattr(env, "STOCK_SOURCE", None)
             stock_fetch = getattr(source, "fetch", None)
             if stock_fetch is None:
                 raise ValueError("Stock service unavailable")
-            if await advance_stock_trial(env.STOCK_DB, now, stock_fetch) == "halted":
+            result = await _market_attempt(advance_stock_trial, env.STOCK_DB, now, stock_fetch, _oslo_day)
+            if result == "halted":
                 failed.append("stocks")
+        except PaperGap as gap:
+            failed.append("stocks missed " + gap.missed.isoformat())
         except Exception:
             failed.append("stocks")
     if failed:

@@ -252,7 +252,13 @@ def _paper_day(prior, histories, window, calendar, now):
         _require([d for d in before["sessions"] if start <= d <= end] ==
                  [d for d in calendar["sessions"] if start <= d <= end])
         last = prior["session"]
-        _require(now >= _utc(prior["decisionAt"]) and last in window[-2:])
+        _require(now >= _utc(prior["decisionAt"]))
+        if last < session:
+            following = next(d for d in calendar["sessions"] if d > last)
+            if following < session:
+                from ..benchmark import PaperGap
+                raise PaperGap(_date(following))
+        _require(last in window[-2:])
         if session == last:
             _require(prior["proofs"] == fingerprints)
             return None
@@ -360,6 +366,8 @@ async def advance_stock_trial(db, now, fetch):
     The caller must supply the dedicated STOCK_SOURCE service and STOCK_DB.
     Receipts remain private. Only a status string leaves this function.
     """
+    from ..benchmark import PaperGap, TemporaryPaperSource, read_paper_feed
+
     try:
         _require(now.tzinfo == timezone.utc and db is not None and callable(fetch))
         raw = await db.prepare("SELECT envelope FROM stock_trial WHERE id=1").first("envelope")
@@ -374,10 +382,7 @@ async def advance_stock_trial(db, now, fetch):
             if prior["halted"]:
                 return "halted"
 
-        response = await fetch(_STOCK_SOURCE, redirect="error")
-        _require(response.status == 200 and not getattr(response, "redirected", False))
-        body = await response.text()
-        _require(isinstance(body, str) and len(body) <= 120_000)
+        body = await read_paper_feed(fetch, _STOCK_SOURCE, 120_000, stock=True)
         window, histories, calendar, decision = _read_projection(json.loads(body, object_pairs_hook=_unique), now)
         state = _paper_day(prior, histories, window, calendar, decision)
         if state is None:
@@ -390,5 +395,7 @@ async def advance_stock_trial(db, now, fetch):
         ).bind(saved, raw).run()
         _require(result.meta.changes == 1)
         return "halted" if state["halted"] else "recorded"
+    except (TemporaryPaperSource, PaperGap):
+        raise
     except Exception:
         raise ValueError("Stock paper trial unavailable") from None

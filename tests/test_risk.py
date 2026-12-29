@@ -7,12 +7,14 @@ refusal is the product.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from trader.risk import (
     DayState,
+    PaperDrawdown,
     KillSwitch,
     OrderIntent,
     RiskGuard,
@@ -68,6 +70,57 @@ class TestConfigurationIsRefusedIfUseless:
     def test_non_positive_caps_are_rejected(self, field):
         with pytest.raises(ValueError, match=field):
             limits(**{field: 0})
+
+
+class TestPaperDrawdown:
+    @pytest.mark.parametrize("equity, halted", [
+        (95_000.01, False), (95_000, True), (94_999.99, True), (0, True), (-1, True),
+    ])
+    def test_marked_value_and_pending(self, equity, halted):
+        pending = ["paper-entry"]
+        start = PaperDrawdown.start(100_000)
+        original = start.checkpoint()
+        current, eligible = start.mark(NOW.date(), equity, pending)
+        assert current.halted is halted
+        assert eligible == (() if halted else tuple(pending))
+        assert pending == ["paper-entry"]
+        assert start.checkpoint() == original
+
+    def test_unrealized_loss_from_peak_and_no_auto_restart(self):
+        today = NOW.date()
+        high, _ = PaperDrawdown.start(100_000).mark(today, 120_000)
+        restored = PaperDrawdown.restore(json.loads(json.dumps(high.checkpoint())))
+        cash, shares, mark = 100_000, 100, 140
+        stopped, pending = restored.mark(today + timedelta(days=1), cash + shares * mark, ("buy",))
+        assert stopped.halted and stopped.peak == 120_000 and not pending
+        restarted = PaperDrawdown.restore(json.loads(json.dumps(stopped.checkpoint())))
+        after, pending = restarted.mark(today + timedelta(days=2), 150_000, ("buy",))
+        assert after == stopped and not pending
+
+    @pytest.mark.parametrize("invalid", [None, True, float("inf"), -float("inf"), float("nan"), "90", 10**400])
+    def test_bad_marks_are_not_decisions(self, invalid):
+        with pytest.raises(ValueError):
+            PaperDrawdown.start(invalid)
+        before = PaperDrawdown.start(100)
+        with pytest.raises(ValueError):
+            before.mark(NOW.date(), invalid)
+        assert before.peak == before.equity == 100
+
+    @pytest.mark.parametrize("change", [
+        {"halted": False}, {"version": True}, {"peak": 80}, {"session": "not-a-date"},
+        {"equity": float("nan")}, {"unknown": 7}, {"session": None},
+    ])
+    def test_reject_bad_restart(self, change):
+        stopped, _ = PaperDrawdown.start(100).mark(NOW.date(), 90)
+        with pytest.raises(ValueError):
+            PaperDrawdown.restore({**stopped.checkpoint(), **change})
+
+    def test_cannot_rewrite_prior_decisions(self):
+        prior, _ = PaperDrawdown.start(100).mark(NOW.date(), 110)
+        for day in (NOW.date(), NOW.date() - timedelta(days=1)):
+            with pytest.raises(ValueError):
+                prior.mark(day, 109)
+        assert prior.equity == 110
 
 
 class TestTheKillSwitch:

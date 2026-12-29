@@ -163,3 +163,65 @@ class PaperVenue:
                 # A dead price feed must not make equity look like zero.
                 marked += position.quantity * position.average_price
         return self._cash + marked
+
+
+class IntradayAccount:
+    """Disposable USD paper account. Restart by replaying the event log.
+
+    No exchange routes or external switch. A loss stop is sticky across UTC
+    days and reconstructs from marks, including peaks between decisions.
+    """
+
+    symbols = ("BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD")
+
+    def __init__(self):
+        from ..risk import RiskGuard, RiskLimits
+
+        self.prices = {}
+        self.venue = PaperVenue(self.prices.__getitem__)
+        self.peak = self.venue.starting_cash
+        self.halt = None
+        self.guard = RiskGuard(RiskLimits(
+            max_order_notional=10_000, max_daily_notional=30_000,
+            max_open_positions=4, daily_loss_limit=5_000,
+            symbol_allowlist=self.symbols), self)
+
+    @property
+    def engaged(self):
+        return self.halt is not None
+
+    def engage(self, reason):
+        if not self.engaged:
+            self.halt = reason
+
+    def reason(self):
+        return self.halt
+
+    def mark(self):
+        from decimal import Decimal
+
+        equity = self.venue.equity()
+        self.peak = max(self.peak, equity)
+        if Decimal(str(equity)) * 100 <= Decimal(str(self.peak)) * 95:
+            self.engage("5% peak drawdown")
+
+    def execute(self, order, now):
+        """Caller checks quote timing. Reprice the risk gate at execution."""
+        from ..risk import OrderIntent, RiskRejection
+
+        symbol = order["symbol"]
+        side, qty = order["side"], order["quantity"]
+        mark = self.prices[symbol]
+        intent = OrderIntent(symbol, side, qty, mark, "paper")
+        positions = self.venue.positions()
+        held = positions[symbol].quantity if symbol in positions else 0
+        self.guard.check(intent, len(positions), held, now)
+        if side == "buy" and (held + qty) * mark * 1.005 > self.guard.limits.max_order_notional:
+            raise RiskRejection("Position exposure limit")
+        if side == "sell" and qty > held:
+            raise RiskRejection("No short positions")
+        before = self.venue.realised_pnl
+        fill = self.venue.market_order(symbol, side, qty)
+        self.guard.record_fill(fill.price * qty, self.venue.realised_pnl - before - fill.fee)
+        self.mark()
+        return dict(price=fill.price, fee=fill.fee, slippage=abs(fill.price - mark) * qty)

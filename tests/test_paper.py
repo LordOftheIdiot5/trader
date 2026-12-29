@@ -519,3 +519,45 @@ def test_legacy_cli_uses_only_local_snapshot(legacy_snapshot, monkeypatch, tmp_p
     assert run.main() == 0
     assert json.loads(target.read_text(encoding="utf-8")) == {"synthetic": 1}
     assert not (tmp_path / "site").exists()
+
+
+def test_intraday_caps_are_checked_at_the_fill_and_roll_in_utc():
+    from trader.adapters.paper import IntradayAccount
+    from trader.risk import RiskRejection
+
+    account = IntradayAccount()
+    stamp = datetime(2027, 1, 2, 23, 59, tzinfo=timezone.utc)
+    for symbol in account.symbols:
+        account.prices[symbol] = 100
+    order = dict(symbol="BTC/USD", side="buy", quantity=90)
+    fill = account.execute(order, stamp)
+    assert fill["price"] == pytest.approx(100.1)
+    assert fill["fee"] == pytest.approx(9.009)
+    assert fill["slippage"] == pytest.approx(9.0)
+    with pytest.raises(RiskRejection, match="exposure"):
+        account.execute(order, stamp)
+    with pytest.raises(RiskRejection):
+        account.execute(dict(order, side="sell", quantity=91), stamp)
+    for symbol in ("ETH/USD", "SOL/USD"):
+        account.execute(dict(order, symbol=symbol), stamp)
+    with pytest.raises(RiskRejection, match="daily"):
+        account.execute(dict(order, symbol="XRP/USD"), stamp)
+    account.execute(dict(order, symbol="XRP/USD"), stamp + timedelta(minutes=1))
+    assert len(account.venue.positions()) == 4
+
+
+def test_intraday_unrealised_drawdown_is_sticky():
+    from trader.adapters.paper import IntradayAccount
+    from trader.risk import RiskRejection
+
+    account = IntradayAccount()
+    stamp = datetime(2027, 1, 2, tzinfo=timezone.utc)
+    order = dict(symbol="BTC/USD", side="buy", quantity=90)
+    account.prices["BTC/USD"] = 100
+    account.execute(order, stamp)
+    account.prices["BTC/USD"] = 40
+    account.mark()
+    account.prices["BTC/USD"] = 100
+    account.mark()
+    with pytest.raises(RiskRejection, match="drawdown"):
+        account.execute(dict(order, side="sell"), stamp + timedelta(days=1))

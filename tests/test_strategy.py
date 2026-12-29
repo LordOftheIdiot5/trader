@@ -854,3 +854,139 @@ def test_extended_reviewed_calendar_warms_only_latest_thirty():
     history[-1]["generated"] = history[-1]["session"]+"T09:30:00Z"
     with pytest.raises(ValueError):
         official_close_history(list(map(json.dumps, history)), **args)
+
+
+def _tick(at, price=100, symbol="ETH/USD", lag=0):
+    return dict(type="quote", at=at.isoformat(),
+                quote=dict(symbol=symbol, price=str(price), source="alchemy",
+                           observed_at=(at - timedelta(seconds=lag)).isoformat(),
+                           received_at=at.isoformat()))
+
+
+def _intent(at, key="one", **options):
+    return dict(dict(type="order", id=key, at=at.isoformat(), symbol="ETH/USD",
+                     quantity=1.0, side="buy"), **options)
+
+
+def test_anytime_paper_intent_needs_later_mark_and_is_replayable():
+    from trader.strategy import replay_intraday
+
+    start = datetime(2026, 12, 27, 23, 59, 47, tzinfo=timezone.utc)
+    intent = _intent(start)
+    events = [intent, intent, _tick(start), _tick(start + timedelta(seconds=5), lag=5)]
+    waiting = replay_intraday(15, events)
+    assert len(waiting["pending"]) == 1 and not waiting["outcomes"]
+    tick = _tick(start + timedelta(seconds=23), 120)
+    events.extend([tick, tick])
+    book = replay_intraday(15, events)
+    assert book == replay_intraday(15, json.loads(json.dumps(events)))
+    [outcome] = book["outcomes"]
+    assert outcome["status"] == "filled" and outcome["observed_at"] == tick["at"]
+    assert outcome["id"] == "one" and outcome["price"] == pytest.approx(120.12)
+    assert book["cash"] == pytest.approx(100_000 - 120.12 * 1.001)
+    assert book["holdings"] == {"ETH/USD": 1.0}
+    assert not book["pending"]
+
+
+def test_anytime_cancel_expire_and_decline():
+    from trader.strategy import replay_intraday
+
+    events = [_intent(NOW), dict(type="cancel", at=NOW.isoformat(), id="one"),
+              _intent(NOW, "two"), _tick(NOW + timedelta(minutes=5)),
+              _intent(NOW + timedelta(minutes=6), "three", quantity=100),
+              _tick(NOW + timedelta(minutes=7))]
+    book = replay_intraday(60, events)
+    assert [o["status"] for o in book["outcomes"]] == ["cancelled", "expired", "rejected"]
+    assert book["cash"] == 100_000 and not book["holdings"]
+
+
+def test_drawdown_cancels_before_filling_and_restart_keeps_stop():
+    from trader.strategy import replay_intraday
+
+    second = timedelta(seconds=1)
+    events = [_intent(NOW, quantity=90), _tick(NOW + second),
+              _intent(NOW + 2*second, "two", side="sell"), _tick(NOW + 3*second, 40),
+              _tick(NOW + timedelta(days=1))]
+    book = replay_intraday(60, events)
+    assert book["halted"] and not book["pending"] and book["holdings"] == {"ETH/USD": 90}
+    assert [o["status"] for o in book["outcomes"]] == ["filled", "halted"]
+    assert replay_intraday(60, json.loads(json.dumps(events))) == book
+
+
+@pytest.mark.parametrize("replacement", [
+    dict(source="other"), dict(symbol="DNB/NOK"), dict(price="NaN"), dict(price="0"),
+    dict(price=True), dict(received_at=(NOW + timedelta(seconds=1)).isoformat()),
+    dict(observed_at=(NOW + timedelta(seconds=1)).isoformat()),
+    dict(observed_at=(NOW - timedelta(seconds=121)).isoformat()), dict(price="101"),
+    dict(observed_at=(NOW - timedelta(seconds=1)).isoformat()), dict(currency="NOK"),
+])
+def test_intraday_rejects_unusable_or_conflicting_observations(replacement):
+    from trader.strategy import replay_intraday
+
+    bad = _tick(NOW)
+    bad["quote"].update(replacement)
+    with pytest.raises(ValueError):
+        replay_intraday(15, [_tick(NOW), bad])
+
+
+@pytest.mark.parametrize("events", [
+    [_intent(NOW), _intent(NOW, quantity=2)],
+    [_intent(NOW, quantity=float("nan"))], [_intent(NOW, quantity=False)],
+    [_intent(NOW, symbol="BTC/EUR")], [_intent(NOW, side="short")],
+    [_intent(NOW), _intent(NOW, "two")], [_tick(NOW), _tick(NOW - timedelta(seconds=1))],
+])
+def test_intraday_rejects_conflicting_or_invalid_intents(events):
+    from trader.strategy import replay_intraday
+
+    with pytest.raises(ValueError):
+        replay_intraday(60, events)
+
+
+@pytest.mark.parametrize("minutes,count", [(15, 30), (60, 21)])
+def test_completed_intervals_only_no_forward_fill_and_independent_execution(minutes, count):
+    from trader.strategy import replay_intraday
+
+    step = timedelta(minutes=minutes)
+    second = timedelta(seconds=1)
+    events = []
+    for i in range(1, count+1):
+        at = NOW + i*step
+        events.extend([_tick(at - second, 100+i), _tick(at, 100+i)])
+    assert not replay_intraday(minutes, events[:-1])["pending"]
+    book = replay_intraday(minutes, events)
+    assert book["readiness"]["ETH/USD"] == count
+    [order] = book["pending"]
+    assert order["side"] == "buy" and order["decision_at"] == at.isoformat()
+    after = replay_intraday(minutes, events + [_tick(at + second, 130)])
+    assert after["outcomes"][0]["status"] == "filled" and not after["pending"]
+    gap = events[:4] + events[6:]
+    assert not replay_intraday(minutes, gap)["pending"]
+    assert not replay_intraday(60 if minutes == 15 else 15, events)["pending"]
+
+
+def test_stale_held_asset_blocks_other_fills_and_clock_expires_order():
+    from trader.strategy import replay_intraday
+
+    events = [_intent(NOW), _tick(NOW + timedelta(seconds=1)),
+              _intent(NOW + timedelta(minutes=3), "two", symbol="BTC/USD"),
+              _tick(NOW + timedelta(minutes=4), symbol="BTC/USD")]
+    stale = replay_intraday(15, events)
+    assert stale["stale_marks"] == ["ETH/USD"]
+    assert stale["pending"][0]["symbol"] == "BTC/USD"
+    events.append(dict(type="clock", at=(NOW + timedelta(minutes=8)).isoformat()))
+    assert replay_intraday(15, events)["outcomes"][-1]["status"] == "expired"
+
+
+def test_sell_and_replay_all_assets():
+    from trader.strategy import replay_intraday
+
+    events = []
+    for i, symbol in enumerate(("BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD")):
+        at = NOW + timedelta(seconds=10*i)
+        events.extend([_intent(at, f"buy{i}", symbol=symbol), _tick(at + timedelta(seconds=1), symbol=symbol),
+                       _intent(at + timedelta(seconds=2), f"sell{i}", symbol=symbol, side="sell"),
+                       _tick(at + timedelta(seconds=3), symbol=symbol)])
+    book = replay_intraday(60, events)
+    assert len(book["outcomes"]) == 8
+    assert not book["holdings"] and not book["pending"]
+    assert book["cash"] == pytest.approx(100_000 - 4 * 0.4)

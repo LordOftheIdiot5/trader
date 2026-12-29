@@ -287,3 +287,77 @@ def test_entry_confirmation_incomplete_history(tmp_path, issue):
     else:
         with pytest.raises(ValueError):
             volume_confirmations(ledger, rows, now)
+
+
+def _paper_batch():
+    return [{"symbol": asset, "error": None, "prices": [{
+        "currency": "USD", "value": "100.012345678", "lastUpdatedAt": "2026-12-29T00:00:01.200Z"
+    }]} for asset in ("SOL", "BTC", "XRP", "ETH")]
+
+
+def _validated(batch, **kwargs):
+    import json
+    from datetime import datetime, timezone
+    from trader.adapters.quotes import alchemy_paper_quotes
+    params = dict(source="alchemy", previous={},
+                  decision_at=datetime(2026, 12, 29, tzinfo=timezone.utc),
+                  received_at=datetime(2026, 12, 29, 0, 0, 2, tzinfo=timezone.utc),
+                  now=datetime(2026, 12, 29, 0, 2, 1, 200000, tzinfo=timezone.utc))
+    params.update(kwargs)
+    return alchemy_paper_quotes(batch if isinstance(batch, str) else json.dumps({"data": batch}), **params)
+
+
+def test_alchemy_validated_at_age_limit_and_replay():
+    batch = _paper_batch()
+    quotes = _validated(batch)
+    assert [q["symbol"] for q in quotes] == ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD"]
+    assert quotes[1] == dict(price="100.012345678", symbol="ETH/USD", source="alchemy",
+                             observed_at="2026-12-29T00:00:01.200000+00:00",
+                             received_at="2026-12-29T00:00:02+00:00")
+    watermarks = {q["symbol"]: q["observed_at"] for q in quotes}
+    with pytest.raises(ValueError):
+        _validated(batch, previous=watermarks)
+    for item in batch:
+        item["prices"][0]["lastUpdatedAt"] = "2026-12-29T00:00:02+00:00"
+    assert len(_validated(batch, previous=watermarks)) == 4
+    watermarks["ETH/USD"] = "2026-12-29T00:00:03Z"
+    with pytest.raises(ValueError):
+        _validated(batch, previous=watermarks)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("currency", "EUR"), ("currency", "USDT"), ("value", 1), ("value", "0.0"),
+    ("value", "NaN"), ("value", "-3"), ("value", "1e500"), ("value", True),
+    ("lastUpdatedAt", "2026-12-29T00:00:01.199999Z"),
+    ("lastUpdatedAt", "2026-12-29T00:00:02.000001Z"),
+    ("lastUpdatedAt", "2026-12-29T00:00:01.500"),
+    ("lastUpdatedAt", "2026-12-29T00:00:01.500-02:00"),
+    ("lastUpdatedAt", None), ("source", "unknown")])
+def test_invalid_alchemy_mark_fails_batch(field, value):
+    batch = _paper_batch()
+    batch[2]["prices"][0][field] = value
+    with pytest.raises(ValueError):
+        _validated(batch)
+
+
+def test_alchemy_no_same_tick_and_no_clock_skew():
+    from datetime import datetime, timezone
+    t = datetime(2026, 12, 29, 0, 0, 1, 200000, tzinfo=timezone.utc)
+    for kwargs in (dict(decision_at=t), dict(now=t), dict(received_at=t.replace(tzinfo=None)),
+                   dict(previous={"BTC/USD": "2026-12-29T00:00:00Z"}), dict(source="other")):
+        with pytest.raises(ValueError):
+            _validated(_paper_batch(), **kwargs)
+
+
+def test_ambiguous_alchemy_response():
+    import json
+    batch = _paper_batch()
+    raw = json.dumps({"data": batch})
+    for bad in (None, [], batch[:-1], batch[1:] + batch[1:2], raw.replace('"value":', '"value":"1","value":'),
+                raw.replace('"ETH"', '"WETH"'), raw.replace('null', '"provider error"'),
+                raw.replace('"data"', '"unexpected"'), raw + raw, " " * 32769):
+        with pytest.raises(ValueError):
+            _validated(bad)
+    batch[-1]["prices"] *= 2
+    with pytest.raises(ValueError):
+        _validated(batch)

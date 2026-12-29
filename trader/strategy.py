@@ -543,3 +543,174 @@ def private_research_pass(*, as_of, crypto_rows, crypto_envelope=None,
     return dict(mode="research_only", asOf=as_of.isoformat(),
                 crypto=_crypto_diagnostics(crypto_envelope, crypto_rows, as_of),
                 stocks=_stock_diagnostics(stock_envelope, issuer_snapshot, as_of))
+
+
+def _intraday_time(value):
+    import re
+    from datetime import timezone
+
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)", value
+    ):
+        raise ValueError("Expected UTC timestamp")
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+class _IntradayReplay:
+    """One private trial. Quote processing and decision intervals are independent."""
+
+    def __init__(self, interval):
+        from .adapters.paper import IntradayAccount
+
+        self.account = IntradayAccount()
+        self.interval = interval
+        self.rule = "momentum_20" if interval == 60 else "sma_10_30"
+        self.history = {s: deque(maxlen=30) for s in self.account.symbols}
+        self.observed = {}
+        self.raw_prices = {}
+        self.requests = {}
+        self.pending = {}
+        self.outcomes = []
+        self.now = None
+
+    def finish(self, symbol, status, **details):
+        order = self.pending.pop(symbol)
+        self.outcomes.append(dict(order, status=status, resolved_at=self.now.isoformat(), **details))
+
+    def submit(self, key, symbol, side, quantity):
+        from datetime import timedelta
+
+        if self.account.engaged or symbol in self.pending:
+            raise ValueError("Halted or already pending")
+        self.pending[symbol] = dict(id=key, symbol=symbol, side=side, quantity=quantity,
+                                    decision_at=self.now.isoformat(),
+                                    expires_at=(self.now + timedelta(minutes=5)).isoformat())
+
+    def decide(self, symbol, observed, prior):
+        # The first new observation confirms that the preceding interval ended.
+        # Only the last observation from that completed interval enters the rule.
+        from datetime import timedelta
+
+        old = self.observed.get(symbol)
+        if old is None:
+            return
+        start = observed.replace(minute=observed.minute // self.interval * self.interval,
+                                 second=0, microsecond=0)
+        if old >= start:
+            return
+        history = self.history[symbol]
+        if start - old > timedelta(seconds=120) or self.now - start > timedelta(seconds=120):
+            history.clear()
+            return
+        history.append(prior)
+        if len(history) < (21 if self.interval == 60 else 30) or symbol in self.pending:
+            return
+        venue = self.account.venue
+        position = venue.positions().get(symbol)
+        held = position.quantity if position else 0
+        target = _contest_target(self.rule, tuple(history), held, venue.cash(), False)
+        if target != held:
+            key = f"{self.rule}:{symbol}:{start.isoformat()}"
+            self.submit(key, symbol, "buy" if target > held else "sell", abs(target - held))
+
+    def quote(self, row):
+        import re
+        from datetime import timedelta
+        from decimal import Decimal
+        from .risk import RiskRejection
+
+        if (type(row) is not dict or set(row) != {"source", "symbol", "price", "observed_at", "received_at"}
+                or row["source"] != "alchemy" or row["symbol"] not in self.account.symbols
+                or not isinstance(row["price"], str)
+                or not re.fullmatch(r"(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,18})?", row["price"])):
+            raise ValueError("Invalid crypto observation")
+        symbol, price = row["symbol"], float(row["price"])
+        observed = _intraday_time(row["observed_at"])
+        received = _intraday_time(row["received_at"])
+        ttl = timedelta(seconds=120)
+        if price <= 0 or not (self.now - ttl <= observed <= received <= self.now):
+            raise ValueError("Stale or invalid observation")
+        account = self.account
+        prior = account.prices.get(symbol)
+        if symbol in self.observed and observed <= self.observed[symbol]:
+            if observed == self.observed[symbol] and Decimal(row["price"]) == self.raw_prices[symbol]:
+                return
+            raise ValueError("Revised or out-of-order observation")
+        self.raw_prices[symbol] = Decimal(row["price"])
+        account.prices[symbol] = price
+        account.mark()
+        order = self.pending.get(symbol)
+        if order and not account.engaged and observed > _intraday_time(order["decision_at"]):
+            # Missing marks on other holdings must never make the book look safer.
+            if all(s == symbol or self.now - self.observed[s] <= ttl for s in account.venue.positions()):
+                try:
+                    fill = account.execute(order, self.now)
+                except RiskRejection as exc:
+                    self.finish(symbol, "rejected", reason=str(exc))
+                else:
+                    self.finish(symbol, "filled", observed_at=observed.isoformat(), **fill)
+        if account.engaged:
+            for s in tuple(self.pending):
+                self.finish(s, "halted", reason=account.halt)
+        else:
+            self.decide(symbol, observed, prior)
+        self.observed[symbol] = observed
+
+    def apply(self, event):
+        import math
+        import re
+
+        fields = {"clock": set(), "cancel": {"id"}, "quote": {"quote"},
+                  "order": {"id", "symbol", "side", "quantity"}}
+        kind = event.get("type") if type(event) is dict else None
+        if not isinstance(kind, str) or kind not in fields or set(event) != fields[kind] | {"type", "at"}:
+            raise ValueError("Invalid replay event")
+        now = _intraday_time(event["at"])
+        if self.now and now < self.now:
+            raise ValueError("Replay time moved backwards")
+        self.now = now
+        for symbol, order in tuple(self.pending.items()):
+            if now >= _intraday_time(order["expires_at"]):
+                self.finish(symbol, "expired")
+        if kind == "quote":
+            self.quote(event["quote"])
+        elif kind == "order":
+            key, symbol, side, qty = (event[k] for k in ("id", "symbol", "side", "quantity"))
+            if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", key)
+                    or symbol not in self.account.symbols or side not in ("buy", "sell")
+                    or type(qty) not in (float, int) or not 0 < qty <= 1e12 or not math.isfinite(qty)):
+                raise ValueError("Invalid paper order")
+            if key in self.requests:
+                if self.requests[key] != event:
+                    raise ValueError("Conflicting paper order")
+                return
+            self.submit(key, symbol, side, qty)
+            self.requests[key] = event.copy()
+        elif kind == "cancel":
+            for symbol, order in tuple(self.pending.items()):
+                if order["id"] == event["id"]:
+                    self.finish(symbol, "cancelled")
+                    return
+            raise ValueError("Unknown pending order")
+
+
+def replay_intraday(interval_minutes, events):
+    """Replay a complete chronological private input log into a new paper book.
+
+    UTC event timestamps are processing times. No IO, shared
+    balance, scheduling, or order route. Replaying the same log on restart gives
+    identical results. Keep the original inputs to resume, never a summary.
+    """
+    if type(interval_minutes) is not int or interval_minutes not in (15, 60):
+        raise ValueError("Expected a 15 or 60 minute decision interval")
+    book = _IntradayReplay(interval_minutes)
+    for event in events:
+        book.apply(event)
+    account = book.account
+    stale = [s for s in book.observed if (book.now - book.observed[s]).total_seconds() > 120]
+    return dict(mode="paper", stale_marks=stale, currency="USD", interval_minutes=interval_minutes,
+                rule=book.rule, cash=account.venue.cash(), equity=account.venue.equity(),
+                holdings={s: p.quantity for s, p in account.venue.positions().items()},
+                pending=list(book.pending.values()), outcomes=book.outcomes,
+                readiness={s: len(history) for s, history in book.history.items()},
+                halted=account.engaged, reason=account.halt)

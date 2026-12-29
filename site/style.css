@@ -105,3 +105,23 @@ footer { padding:1.7rem 0 2rem; flex-wrap:wrap }
   table { font-size:.74rem }
   footer { gap:.4rem }
 }
+
+#trials { margin-bottom:1rem; scroll-margin-top:1rem }
+#trials .heading { gap:.5rem }
+#trials h3 { font-size:1.1rem; margin:0 }
+#trials .unit { font:600 .8rem ui-monospace,monospace; color:var(--blue) }
+#trials .intro-note { margin-top:.5rem }
+.books { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; margin:1.25rem 0 }
+.books article { display:flex; flex-direction:column; padding:clamp(.9rem,1.6vw,1.5rem); background:var(--base); border:1px solid var(--line); border-radius:12px }
+.books article>p { flex:1; margin:.4rem 0 1.1rem; font-size:.94rem }
+.report { border-top:1px solid var(--line); padding-top:.8rem; color:var(--gold) }
+.report p { margin-top:.18rem; font-size:.9rem }
+.report dd { color:var(--text); overflow-wrap:anywhere }
+.report dl { margin-bottom:0; font-size:.92rem }
+.report dl div { gap:.5rem; flex-wrap:wrap }
+.report dl div:last-child { border-bottom:none }
+.trial-link { display:inline-block; color:var(--mint); padding:.65rem 0 }
+@media(max-width:760px) {
+  .books { grid-template-columns:minmax(0,1fr) }
+  #trials .tag { font-size:.69rem; letter-spacing:.05em }
+}

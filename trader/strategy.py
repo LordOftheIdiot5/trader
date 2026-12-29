@@ -279,3 +279,130 @@ def compare_issuer_evidence(control, directory, feed, sources, captured_at):
             action = "keep_exit" if signal == "sell" else "hold"
         result.append(dict(listingId=key, priceOnly=signal, research=action, events=events))
     return dict(mode="research_only", decisionAt=cutoff.isoformat(), comparison=result)
+
+
+# Fixed, offline controls. There is deliberately no venue, persistence,
+# provider, tuning parameter or call from the scheduled trading path.
+_PAPER_RULES = ("sma_10_30", "momentum_20", "breakout_20_10")
+
+
+def _contest_dates(plan, rows, currency):
+    """Check the already authorized marks before calculating any results."""
+    from datetime import timedelta
+    from .benchmark import Mark, _finite, _utc, _TRIAL
+    from .strategies.crossover import _CLOSED, _OSLO, _oslo_time
+
+    crypto = {s+"/USD" for s in _TRIAL.values()}
+    if (not isinstance(plan.symbols, tuple) or not plan.symbols
+            or not all(isinstance(s, str) for s in plan.symbols)
+            or len(set(plan.symbols)) != len(plan.symbols)
+            or not ((currency == "USD" and set(plan.symbols) <= crypto)
+                    or (currency == "NOK" and set(plan.symbols) == set(_OSLO)))):
+        raise ValueError("invalid_universe")
+    previous, last_ready = None, None
+    for i, marks in enumerate(rows):
+        if (not isinstance(marks, tuple) or not all(isinstance(m, Mark) for m in marks)
+                or tuple(m.symbol for m in marks) != plan.symbols):
+            raise ValueError("incomplete_mark_set")
+        day = None
+        for j, m in enumerate(marks):
+            if (not _finite(m.price) or not 0 < m.price < 1e15
+                    or not _utc(m.observed) or not _utc(m.available)
+                    or m.observed > m.available
+                    or (m.available - m.observed).total_seconds() > plan.max_age_seconds
+                    or (last_ready and m.observed <= last_ready)):
+                raise ValueError("invalid_mark")
+            if currency == "USD":
+                clock = m.observed
+                if any((clock.hour, clock.minute, clock.second, clock.microsecond)):
+                    raise ValueError("unfinished_close")
+            else:
+                clock = _oslo_time(m.observed)
+                if (not "2026-12-01" <= str(clock.date()) <= "2027-01-31"
+                        or clock.weekday() >= 5 or str(clock.date()) in _CLOSED
+                        or not (9, 0, 0, 0) <= (clock.hour, clock.minute,
+                                                clock.second, clock.microsecond) <= (16, 30, 0, 0)
+                        or (i and abs(m.price - rows[i-1][j].price) >= rows[i-1][j].price*.25)):
+                    raise ValueError("unverified_oslo_mark")
+            if day and day != clock.date():
+                raise ValueError("mixed_sessions")
+            day = clock.date()
+        if previous:
+            expected = previous + timedelta(days=1)
+            while currency == "NOK" and (expected.weekday() >= 5 or str(expected) in _CLOSED):
+                expected += timedelta(days=1)
+            if day != expected:
+                raise ValueError("nonconsecutive_session")
+        previous = day
+        last_ready = max(m.available for m in marks)
+        if i < 30 and last_ready > plan.training_end:
+            raise ValueError("future_warmup")
+        if i == 29 and any((plan.training_end-m.observed).total_seconds() > plan.max_age_seconds
+                           for m in marks):
+            raise ValueError("stale_warmup")
+
+
+def _contest_target(rule, series, owned, cash, whole):
+    latest = series[-1]
+    if rule == "sma_10_30":
+        fast, slow = sum(series[-10:])/10, sum(series)/30
+        enter, leave = fast > slow, fast < slow
+    elif rule == "momentum_20":
+        enter, leave = latest > series[-21], latest < series[-21]
+    else:
+        enter, leave = latest > max(series[-21:-1]), latest < min(series[-11:-1])
+    if owned:
+        return 0 if leave else owned
+    size = .02 * cash / latest if enter else 0
+    if size == float("inf"):
+        raise ValueError("invalid_size")
+    return int(size) if whole else round(size, 8)
+
+
+def simulate_contenders(plan, warmup, marks, *, currency):
+    """Reproduce three fixed long-only rules using the same offline inputs.
+
+    Provide 30 complete warm-up tuples of Mark followed by one tuple per
+    predeclared Holdout date. USD timestamps denote the midnight immediately
+    after the price day. NOK uses the reviewed Oslo calendar and whole shares.
+    Each order is sized at the decision, before seeing its execution price.
+    The evaluator's linear costs apply to each side, including entries.
+    Return the three ledgers together or refuse the entire comparison.
+    """
+    from .benchmark import Holdout, EvaluationStep, _finite, _utc, evaluate_holdout
+
+    if (not isinstance(plan, Holdout) or not _utc(plan.training_end)
+            or not isinstance(plan.dates, tuple) or not 2 <= len(plan.dates) <= 5000
+            or not all(_utc(at) for at in plan.dates)
+            or not isinstance(warmup, tuple) or len(warmup) != 30
+            or not isinstance(marks, tuple) or len(marks) != len(plan.dates)):
+        raise ValueError("invalid_window")
+    if (not all(_finite(v) and v >= 0 for v in (plan.fee_bps, plan.spread_bps,
+                plan.slippage_bps, plan.operating_cost_per_step, plan.capital, plan.max_age_seconds))
+            or plan.capital <= 0):
+        raise ValueError("invalid_terms")
+    _contest_dates(plan, warmup + marks, currency)
+    rate = (plan.fee_bps + plan.spread_bps/2 + plan.slippage_bps) / 10000
+    results = {}
+    for rule in _PAPER_RULES:
+        history = [deque((m.price for m in series), maxlen=30) for series in zip(*warmup)]
+        decision, cash = plan.training_end, plan.capital
+        units = (0,) * len(plan.symbols)
+        steps = []
+        for at, batch in zip(plan.dates, marks):
+            target = tuple(_contest_target(rule, tuple(series), held, cash, currency == "NOK")
+                           for series, held in zip(history, units))
+            changes = [(qty-old)*m.price for qty, old, m in zip(target, units, batch)]
+            cash -= sum(changes) + sum(map(abs, changes))*rate + plan.operating_cost_per_step
+            equity = cash + sum(qty*m.price for qty, m in zip(target, batch))
+            if not _finite(cash) or not _finite(equity) or cash < 0:
+                raise ValueError("infeasible_fill")
+            steps.append(EvaluationStep(at, batch, decision,
+                                        "hold" if target == units else "rebalance",
+                                        target, cash, equity, True))
+            decision, units = at, target
+            for series, m in zip(history, batch):
+                series.append(m.price)
+        results[rule] = tuple(steps)
+        evaluate_holdout(plan, results[rule])
+    return results

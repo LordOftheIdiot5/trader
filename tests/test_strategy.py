@@ -521,3 +521,113 @@ def test_effective_decision_includes_service_clock_latency():
     _run_stock(db, doc, now=clock)
     _run_stock(db, _stock_fixture(31))
     assert not db.stored()["state"]["fills"]
+
+
+# Synthetic dates and amounts only. Never use an order adapter in this comparison.
+def _contest(prices=None, weeks=False):
+    from trader.benchmark import Holdout, Mark
+    prices = prices or list(range(100, 136))
+    symbols = ("BTC/USD",)
+    clocks = tuple(NOW + timedelta(days=i) for i in range(len(prices)))
+    if weeks:
+        symbols = tuple("ref:XOSL:" + name for name in _LISTINGS)
+        clocks = tuple(datetime.fromisoformat(d+"T15:00:00+00:00") for d in _SESSIONS[:len(prices)])
+    rows = tuple(tuple(Mark(symbol, price, stamp, stamp) for symbol in symbols)
+                 for stamp, price in zip(clocks, prices))
+    plan = Holdout(symbols, clocks[29], clocks[30:], 100000, 7*86400, 10, 0, 10, 100, 500)
+    return plan, rows[:30], rows[30:]
+
+
+def test_offline_contenders_use_previous_mark_and_charge_the_same_costs():
+    from trader.strategy import simulate_contenders
+    from trader.benchmark import evaluate_holdout
+    args = _contest()
+    results = simulate_contenders(*args, currency="USD")
+    assert results == simulate_contenders(*args, currency="USD")
+    assert tuple(results) == ("sma_10_30", "momentum_20", "breakout_20_10")
+    for rows in results.values():
+        first = rows[0]
+        assert first.units == (round(2000 / 129, 8),)
+        assert first.decision_at == args[0].training_end < first.at
+        assert first.cash == pytest.approx(100000 - first.units[0]*130*1.002)
+        costs = evaluate_holdout(args[0], rows)["strategy"]
+        assert costs["fees"] == costs["slippage"] > 0
+        assert all(r.status == "hold" for r in rows[1:])
+
+
+def test_future_move_changes_equity_but_never_the_preceding_order():
+    from trader.strategy import simulate_contenders
+    a = simulate_contenders(*_contest(), currency="USD")
+    b = simulate_contenders(*_contest(list(range(100, 131))+[80, 78, 77, 76]), currency="USD")
+    for label in a:
+        assert a[label][0] == b[label][0]
+        assert a[label][1].units == b[label][1].units
+        assert a[label][1].equity != b[label][1].equity
+        assert all(row.units[0] >= 0 for row in b[label])
+    for label in ("breakout_20_10", "momentum_20"):
+        assert b[label][2].units == (0,) and b[label][2].status == "rebalance"
+
+
+def test_competing_rules_distinguish_a_retracement_and_hold_flat():
+    from trader.strategy import simulate_contenders
+    data = _contest([90]*20+[110]*9+[100]*5)
+    rows = simulate_contenders(*data, currency="USD")
+    assert rows["sma_10_30"][0].units == (20,)
+    assert rows["momentum_20"][0].units == (20,)
+    assert rows["breakout_20_10"][0].units == (0,)
+    for run in simulate_contenders(*_contest([100]*34), currency="USD").values():
+        assert all(step.equity == 100000 and step.status == "hold" for step in run)
+
+
+def test_oslo_contenders_require_reviewed_sessions_and_whole_shares():
+    from trader.strategy import simulate_contenders
+    p, warm, rows = _contest(weeks=True)
+    for run in simulate_contenders(p, warm, rows, currency="NOK").values():
+        assert run[0].units == (15,)*5
+    with pytest.raises(ValueError):
+        simulate_contenders(p, warm[:12]+warm[13:]+rows[:1], rows, currency="NOK")
+
+
+@pytest.mark.parametrize("fault", [
+    "late", "same", "warmup", "gap", "nan", "currency", "symbol", "schedule",
+    "stale", "duplicate", "cost", "overdraft", "limit", "bad_warm", "unfinished",
+])
+def test_competition_fails_as_a_unit(fault):
+    from dataclasses import replace
+    from trader.strategy import simulate_contenders
+    plan, warm, rows = _contest()
+    currency = "USD"
+    mark = rows[0][0]
+    if fault == "late":
+        mark = replace(mark, available=mark.available+timedelta(seconds=1))
+    elif fault == "same":
+        mark = replace(mark, observed=plan.training_end)
+    elif fault == "warmup":
+        warm = warm[1:]
+    elif fault == "gap":
+        rows = rows[:2]+rows[3:]
+        plan = replace(plan, dates=plan.dates[:2]+plan.dates[3:])
+    elif fault == "nan":
+        mark = replace(mark, price=float("nan"))
+    elif fault == "currency":
+        currency = "NOK"
+    elif fault == "symbol":
+        mark = replace(mark, symbol="ETH/USD")
+    elif fault == "schedule":
+        plan = replace(plan, dates=plan.dates[1:])
+    elif fault == "stale":
+        plan = replace(plan, max_age_seconds=100)
+    elif fault == "duplicate":
+        warm = warm[:5]+warm[4:5]+warm[6:]
+    elif fault == "cost":
+        plan = replace(plan, fee_bps=-1)
+    elif fault == "overdraft":
+        mark = replace(mark, price=10**7)
+    elif fault == "limit":
+        plan = replace(plan, max_turnover_pct=1)
+    elif fault == "bad_warm":
+        warm = warm[:-1]+((replace(warm[-1][0], available=plan.dates[0]),),)
+    elif fault == "unfinished":
+        warm = warm[:-1]+((replace(warm[-1][0], observed=plan.training_end-timedelta(hours=1)),),)
+    with pytest.raises(ValueError):
+        simulate_contenders(plan, warm, ((mark,),)+rows[1:], currency=currency)

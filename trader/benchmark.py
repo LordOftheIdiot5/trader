@@ -813,7 +813,7 @@ async def _retry_time():
     return datetime.now(timezone.utc)
 
 
-async def _market_attempt(advance, db, now, fetch, session_day):
+async def _market_attempt(advance, db, now, fetch, session_day, *, audit=None):
     try:
         return await advance(db, now, fetch)
     except TemporaryPaperSource:
@@ -822,6 +822,8 @@ async def _market_attempt(advance, db, now, fetch, session_day):
                 or session_day(again) != session_day(now)):
             raise
         # Reload the ledger to honor intervening pauses and completed writes.
+        if audit is not None:
+            audit.update(retried=True, retryReason="temporary_source")
         return await advance(db, again, fetch)
 
 
@@ -861,18 +863,178 @@ async def advance_cloud_trial(db, now, fetch):
     return "duplicate"
 
 
+DAILY_JOURNAL_SCHEMA = """CREATE TABLE IF NOT EXISTS paper_daily_journal(
+ book TEXT NOT NULL, kind TEXT NOT NULL, event_key TEXT NOT NULL,
+ report TEXT NOT NULL CHECK(json_valid(report)), PRIMARY KEY(book,kind,event_key))"""
+
+
+def _daily_rows(book, raw, checked_at):
+    """Project verified paper facts only, never provider documents or proof histories."""
+    from datetime import date, timedelta
+    from .state import _crypto_book, _stock_book, _check
+    from .strategies.crossover import _OSLO, _unique, _utc as stamp
+
+    stocks = book == "stocks"
+    if stocks:
+        _check(isinstance(raw, str) and len(raw) <= 850000)
+        data = json.loads(raw, object_pairs_hook=_unique)
+        if data == {}:
+            return
+        last = stamp(data["state"]["decisionAt"])
+        _check(last <= checked_at and _stock_book(raw, last)["status"] in
+               ("warming", "active", "halted"))
+        rows = data["log"]
+        symbols = tuple(_OSLO)
+    else:
+        _check(book == "crypto")
+        _crypto_book(raw, checked_at)  # includes sealed replay, even when paused
+        _, encoded, _ = json.loads(raw)
+        _, warm, days = json.loads(encoded)
+        history = [json.loads(prices) for _, prices in warm]
+        rows = [json.loads(day[3]) for day in days]
+        symbols = tuple(s + "/USD" for s in _TRIAL.values())
+
+    prior, equity, peak, costs = {}, 100000., 100000., 0.
+    for index, row in enumerate(rows):
+        day = row["session" if stocks else "day"]
+        at = row["decisionAt" if stocks else "savedUTC"]
+        if stocks:
+            pending = row["pending"]
+        else:
+            history.append(json.loads(days[index][2]))
+            history = history[-30:]
+            pending = {s: dict(side=side, quantity=q, decisionAt=at)
+                       for s, side, q in row["pending"]}
+        orders, decisions, resolved = [], [], set()
+        for fill in row["fills"]:
+            s = fill["listingId" if stocks else "symbol"]
+            order = prior[s]
+            q = fill["quantity"]
+            if stocks:
+                slip = fill["slippage"]
+                gross = slip * (1001 if fill["side"] == "buy" else 999)
+                price = fill.get("price", gross / q)
+                _check(type(price) in (float, int) and math.isclose(price * q, gross))
+                source = "simulated" if "price" in fill else "derived_from_charges"
+                traded = fill["tradeAt"]
+            else:
+                price = fill["price"]
+                slip = abs(price - history[-1][s]) * q
+                source = "simulated"
+                traded = (date.fromisoformat(day) + timedelta(days=1)).isoformat() + "T00:00:00Z"
+            costs += slip + fill["fee"]
+            orders.append(dict(symbol=s, status="filled", side=fill["side"], quantity=q,
+                               decisionAt=order["decisionAt"], price=price, priceSource=source,
+                               tradeAt=traded, fee=fill["fee"], slippage=slip))
+            resolved.add(s)
+        for s, order in prior.items():
+            if s in resolved:
+                continue
+            status = ("rejected" if not stocks and s in row["rejected"] else
+                      "cancelled" if row["halted"] else "carried")
+            _check(status != "carried" or (stocks and pending.get(s) == order))
+            reason = {"rejected": "risk_gate", "cancelled": "loss_stop",
+                      "carried": "awaiting_eligible_mark"}[status]
+            orders.append(dict(symbol=s, status=status, side=order["side"],
+                               quantity=order["quantity"], decisionAt=order["decisionAt"], reason=reason))
+
+        for s in symbols:
+            order = pending.get(s)
+            new = bool(order and order["decisionAt"] == at)
+            held = row["holdings"].get(s, 0)
+            action = order["side"] if new else "hold"
+            if row["halted"]:
+                action, reason = "stopped", "loss_stop"
+            elif stocks and not row["signals"]:
+                action, reason = "waiting", "warmup"
+            elif stocks:
+                reason = row.get("reasons", {}).get(s)
+                if reason is None:
+                    reason = ("awaiting_eligible_mark" if order and not new else
+                              "fast_above_flat" if action == "buy" else
+                              "fast_below_held" if action == "sell" else "not_recorded")
+                _check(reason in {"awaiting_eligible_mark", "fast_above_flat", "fast_below_held",
+                                  "averages_equal", "already_held", "already_flat",
+                                  "below_one_share", "not_recorded"})
+            else:
+                fast = sum(mark[s] for mark in history[-10:]) / 10
+                slow = sum(mark[s] for mark in history) / 30
+                reason = ("fast_above_flat" if action == "buy" else
+                          "fast_below_held" if action == "sell" else
+                          "averages_equal" if fast == slow else "already_held" if held else
+                          "no_order_size" if fast > slow else "already_flat")
+            decisions.append(dict(symbol=s, action=action, reason=reason, held=held,
+                                  observations=row["readiness"][s] if stocks else 30))
+            if new:
+                orders.append(dict(symbol=s, status="pending", side=action,
+                                   quantity=order["quantity"], decisionAt=at, reason=reason))
+        value = row["equity"]
+        peak = max(peak, value)
+        basket = ((row["benchmark"] or {}).get("equity") if stocks else
+                  row["basket"] if index else None)
+        yield dict(session=day, decisionAt=at, mode="paper", strategy="sma_10_30",
+                   currency="NOK" if stocks else "USD", basis=row["basis"] if stocks else "daily_close",
+                   halted=row["halted"], decisions=decisions, orders=orders,
+                   equity=value, cash=row["cash"], costs=costs, cashBenchmark=100000,
+                   basket=basket, smallBasket=row["smallBasket"] if index and not stocks else None,
+                   pnl=value-equity, netPnl=value-100000, returnPct=(value/100000-1)*100,
+                   drawdownPct=(peak-value)*100/peak,
+                   excessVsBasket=None if basket is None else value-basket)
+        prior, equity = pending, value
+
+
+async def _journal_daily(env, book, started, outcome):
+    from .state import _OWNER_SQL
+    db = env.STOCK_DB if book == "stocks" else env.TRIAL_DB
+    checked = max(started, datetime.now(timezone.utc))
+    attempt = dict(mode="paper", startedAt=started.isoformat(), checkedAt=checked.isoformat(),
+                   book=book, **outcome)
+    await db.prepare("""INSERT INTO paper_daily_journal(book,kind,event_key,report)
+        VALUES(?,'attempt',?,?) ON CONFLICT(book,kind,event_key) DO NOTHING""").bind(
+            book, started.isoformat(), _compact(attempt)).run()
+    if book == "stocks" and (getattr(env, "STOCK_BASIS", None) != "official_close"
+                             or getattr(env, "STOCK_GRANT", None) != "xosl-five-private-paper-v1"):
+        return
+    raw = await db.prepare(_OWNER_SQL[book]).first("envelope")
+    known = await db.prepare("""SELECT json_group_array(event_key) AS envelope
+        FROM paper_daily_journal WHERE book=? AND kind='session' """).bind(book).first("envelope")
+    seen = set(json.loads(known))
+    rows = list(_daily_rows(book, raw, checked))
+    missing = []
+    for row in rows:
+        if row["session"] in seen:
+            continue
+        fresh = (row is rows[-1] and outcome["status"] in ("recorded", "halted")
+                 and datetime.fromisoformat(row["decisionAt"]) >= started)
+        missing.append(dict(row, book=book, capturedAt=checked.isoformat(),
+                            origin="forward" if fresh else "recovered"))
+    # Rebuild missing sessions from the original ledger without replaying trades.
+    for i in range(0, len(missing), 10):
+        await db.prepare("""INSERT INTO paper_daily_journal(book,kind,event_key,report)
+            SELECT ?, 'session', json_extract(value,'$.session'), value
+            FROM json_each(?) WHERE 1 ON CONFLICT(book,kind,event_key) DO NOTHING""").bind(
+                book, _compact(missing[i:i+10])).run()
+
+
 async def scheduled_paper(env, now, fetch):
     """No public handler. Each trial fails independently, without logging positions."""
     failed = []
+    audit = {"crypto": dict(status="failed")}
     try:
-        result = await _market_attempt(advance_cloud_trial, env.TRIAL_DB, now, fetch, datetime.date)
+        result = await _market_attempt(advance_cloud_trial, env.TRIAL_DB, now, fetch, datetime.date, audit=audit["crypto"])
+        audit["crypto"]["status"] = result
         if result == "halted":
             failed.append("crypto")
     except PaperGap as gap:
+        audit["crypto"].update(status="missed", missed=gap.missed.isoformat())
         failed.append("crypto missed " + gap.missed.isoformat())
+    except TemporaryPaperSource:
+        audit["crypto"]["status"] = "source_unavailable"
+        failed.append("crypto")
     except Exception:
         failed.append("crypto")
     if getattr(env, "STOCK_ENABLED", None) == "1":
+        audit["stocks"] = dict(status="failed")
         try:
             from .strategies.crossover import advance_stock_trial, _oslo_day
             source = getattr(env, "STOCK_SOURCE", None)
@@ -885,15 +1047,29 @@ async def scheduled_paper(env, now, fetch):
                     raise ValueError("Missing private close grant")
                 result = await advance_stock_trial(env.STOCK_DB, now, stock_fetch, official=True)
             elif basis is None:
-                result = await _market_attempt(advance_stock_trial, env.STOCK_DB, now, stock_fetch, _oslo_day)
+                result = await _market_attempt(advance_stock_trial, env.STOCK_DB, now, stock_fetch, _oslo_day, audit=audit["stocks"])
             else:
                 raise ValueError("Unknown stock basis")
+            audit["stocks"]["status"] = result
             if result == "halted":
                 failed.append("stocks")
         except PaperGap as gap:
+            audit["stocks"].update(status="missed", missed=gap.missed.isoformat())
             failed.append("stocks missed " + gap.missed.isoformat())
+        except TemporaryPaperSource:
+            audit["stocks"]["status"] = "source_unavailable"
+            failed.append("stocks")
         except Exception:
             failed.append("stocks")
+    if getattr(env, "PAPER_RESEARCH", None) == "1":
+        journal_failed = False
+        for book, outcome in audit.items():
+            try:
+                await _journal_daily(env, book, now, outcome)
+            except Exception:
+                journal_failed = True
+        if journal_failed:
+            failed.append("private daily journal incomplete")
     if failed:
         raise RuntimeError("Paper trial needs review: " + ", ".join(failed)) from None
 

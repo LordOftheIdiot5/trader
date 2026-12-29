@@ -329,6 +329,7 @@ def _paper_day(prior, histories, window, calendar, now, *, basis="unadjusted_las
             costs += slip + fee
             current["fills"].append(dict(listingId=s,
                                          tradeAt=(_close_times(session)[1] if official else histories[s][-1]["lastTradeAt"]),
+                                         price=float(gross / qty),
                                          fee=float(fee), slippage=float(slip), **order))
 
     equity = cash + sum(q * prices[s] for s, q in holdings.items())
@@ -341,12 +342,14 @@ def _paper_day(prior, histories, window, calendar, now, *, basis="unadjusted_las
     current["peak"] = peak
     # Loss stop on the simulated account, including unrealised losses.
     current["halted"] = current["equity"] <= peak * .95
+    current["reasons"] = {}
     if current["halted"]:
         current["pending"].clear()
     else:
         for s in _OSLO:
             if s in current["pending"]:
                 current["signals"][s] = "hold"
+                current["reasons"][s] = "awaiting_eligible_mark"
                 continue
             values = [Decimal(r[price_key]) for r in histories[s]]
             fast = sum(values[-10:]) * 3
@@ -359,6 +362,12 @@ def _paper_day(prior, histories, window, calendar, now, *, basis="unadjusted_las
             elif fast < slow and held:
                 action = "sell"
             current["signals"][s] = action
+            current["reasons"][s] = (
+                "fast_above_flat" if action == "buy" else
+                "fast_below_held" if action == "sell" else
+                "averages_equal" if fast == slow else
+                "already_held" if held else
+                "below_one_share" if fast > slow else "already_flat")
             if action != "hold":
                 current["pending"][s] = {"side": action, "quantity": qty,
                                          "decisionAt": current["decisionAt"]}

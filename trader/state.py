@@ -329,7 +329,12 @@ def _stock_book(raw, now):
            and isinstance(log, list) and log and data["digest"] == _digest([state, log]))
     _check(_digest(log[-1]) == _digest({k: v for k, v in state.items()
                                        if k not in ("calendar", "proofs")}))
+    basis = state["basis"]
+    _check(basis in ("unadjusted_last_trade", "official_close"))
     calendar, ids = state["calendar"], set(_OSLO)
+    if basis == "official_close":
+        _check(calendar["id"] == "xosl-winter-2026-close" and calendar["from"] == "2026-11-13"
+               and calendar["through"] == "2027-01-31")
     as_of = _oslo_day(now)
     if as_of > _date(calendar["through"]):
         return dict(status="stale", currency="NOK")
@@ -357,7 +362,7 @@ def _stock_book(raw, now):
     for row in log:
         at, day = stamp(row["decisionAt"]), row["session"]
         _check(row["mode"] == "paper" and row["currency"] == "NOK"
-               and row["basis"] == "unadjusted_last_trade" and row["cashBenchmark"] == 100000
+               and row["basis"] == basis and row["cashBenchmark"] == 100000
                and at <= now and _date(day) < _oslo_day(at) and day in calendar["sessions"])
         pos = calendar["sessions"].index(day)
         _check(not prev or (pos > 0 and prev["session"] == calendar["sessions"][pos-1]
@@ -369,6 +374,11 @@ def _stock_book(raw, now):
         _check(set(counts) == ids and all(type(n) is int and 0 <= n <= min(pos+1, 30)
                                         for n in counts.values()))
         ready = min(counts.values()) == 30
+        if basis == "official_close":
+            _check(ready and re.fullmatch("[a-f0-9]{64}", row["closeReceipt"])
+                   and "2026-12-29" <= str(_oslo_day(at)) <= calendar["through"])
+        else:
+            _check("closeReceipt" not in row)
         _check(ready or not history)
         _check(not prev or all(counts[k] >= prev["readiness"][k] for k in ids))
         _amount(row["cash"])
@@ -380,6 +390,9 @@ def _stock_book(raw, now):
             k, decision = f["listingId"], f["decisionAt"]
             _check(k in outstanding)
             prior = outstanding.pop(k)
+            if basis == "official_close":
+                _check(f["tradeAt"] == day + "T15:30:00Z"
+                       and stamp(decision) < stamp(day + "T13:00:00Z"))
             _check(all(prior[a] == f[a] for a in ("side", "quantity", "decisionAt"))
                    and stamp(decision) < stamp(f["tradeAt"]) <= at
                    and str(_oslo_day(stamp(f["tradeAt"]))) == day)
@@ -438,10 +451,12 @@ def _stock_book(raw, now):
     pending = [dict(day=dated[o["decisionAt"]], decisionAt=stamp(o["decisionAt"]).isoformat(),
                     **order(k, o)) for k, o in outstanding.items()]
     sessions = calendar["sessions"]
-    return _book("NOK", state, at, history, pending, fills, {symbol(k): v for k, v in held.items()},
+    book = _book("NOK", state, at, history, pending, fills, {symbol(k): v for k, v in held.items()},
                  {symbol(k): v for k, v in signals.items()}, state["costs"],
                  [dict(symbol=symbol(k), sessions=n) for k, n in sorted(counts.items())],
                  next_session=sessions[pos+1] if pos+1 < len(sessions) else None)
+    book["basis"] = basis
+    return book
 
 
 async def owner_report(env, now):
@@ -461,6 +476,9 @@ async def owner_report(env, now):
                 continue
             status = "invalid"
             report = (_stock_book if book == "stocks" else _crypto_book)(raw, now)
+            if book == "stocks" and getattr(env, "STOCK_BASIS", None) == "official_close":
+                _check(report.get("basis", "official_close") == "official_close")
+                report["basis"] = "official_close"
             json.dumps(report, allow_nan=False)
             await _attach_research(env, book, report, now)
             result[book] = report

@@ -488,3 +488,59 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
     assert "Yahoo" not in (dest/"trader"/"adapters"/"quotes.py").read_text(encoding="utf-8")
     subprocess.run([sys.executable,"-B","-c","from trader.adapters.quotes import intraday_tick; "
                     "from trader.strategy import intraday_step"],cwd=dest,check=True)
+
+
+def test_official_private_service_offline(tmp_path):
+    import ast
+    import shutil
+    import subprocess
+    from pathlib import Path
+    tree=ast.parse((Path(__file__).parents[1]/"scripts/run.py").read_bytes())
+    adapter=next(n.value.value for n in tree.body if isinstance(n,ast.Assign)
+                 and getattr(n.targets[0],"id",None)=="_OSLO_CLOSE_INPUTS")
+    assert 'redirect:"error"' in adapter and 'cache:"no-store"' in adapter
+    if not shutil.which("node"):
+        pytest.skip("Node required for Worker replay")
+    test=tmp_path/"check.mjs"
+    test.write_text(adapter.replace("export default {","const worker={")+r"""
+import assert from "node:assert/strict";
+const Real=Date;
+globalThis.Date=class extends Real {
+  static now(){return Real.parse("2026-12-29T11:02:00Z")}
+  constructor(...args){super(...(args.length?args:[Date.now()]))}
+};
+globalThis.setTimeout=(fn,ms)=>ms===500?queueMicrotask(fn):null;
+let calls=0,mode="ok";
+globalThis.fetch=async(url,init)=>{
+  calls++;
+  assert.equal(init.redirect,"error");
+  const isin=new URL(url).pathname.split("/").at(-1).split("-")[0];
+  const lines=["Equities","XOSL",isin,"Date;Open;High;Low;Last;Close;Number of Shares;Number of Trades;Turnover;vwap"];
+  for(const d of sessions())lines.push(d.split("-").reverse().join("/")+";100;101;98;100;99;100;1;10000;100");
+  lines.push("24/12/2026;0;0;0;0;99;0;0;0;0");
+  if(mode==="holiday")lines[lines.length-1]+="1";
+  if(mode==="missing")lines.splice(5,1);
+  if(mode==="duplicate")lines.push(lines[4]);
+  if(mode==="wrong")lines[2]="other";
+  const r=new Response(lines.join("\n"),{status:mode==="blocked"?403:200});
+  Object.defineProperty(r,"url",{value:mode==="redirect"?url+"x":url});
+  return r;
+};
+const url="https://stock.internal/v1/xosl/closes";
+assert.equal((await worker.fetch(new Request(url+"?date=1"))).status,404);
+assert.equal(calls,0);
+const response=await worker.fetch(new Request(url));
+assert.equal(response.status,200);
+assert.equal(calls,5);
+const {raw,receipt_sha256}=await response.json();
+assert.equal(receipt_sha256.length,64);
+const listings=JSON.parse(raw).listings;
+assert.equal(listings.length,5);
+assert.ok(listings.every(x=>x.observations.length===30&&x.observations.at(-1).date==="2026-12-28"));
+for(mode of ["holiday","missing","duplicate","wrong","redirect","blocked"]){
+  calls=0;
+  assert.equal((await worker.fetch(new Request(url))).status,503);
+  assert.equal(calls,1);
+}
+""",encoding="utf-8")
+    subprocess.run(["node",str(test)],check=True,timeout=15)

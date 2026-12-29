@@ -375,7 +375,20 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
     from trader.strategy import intraday_report
 
     db = sqlite3.connect(":memory:")
+    from trader.adapters.quotes import INTRADAY_JOURNAL_SCHEMA
     db.execute(INTRADAY_SCHEMA)
+    db.execute(INTRADAY_JOURNAL_SCHEMA)
+    fault = None
+
+    async def batch(statements):
+        with db:
+            first = await statements[0].run()
+            if fault == "interrupt":
+                raise RuntimeError("interrupted")
+            second = await statements[1].run()
+        if fault == "ack":
+            raise RuntimeError("response lost")
+        return [first, second]
     db.execute("INSERT INTO intraday(id,mode) VALUES (1,'check')")
 
     class JsNull:
@@ -392,6 +405,7 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
 
         async def first(self, key):
             row = db.execute(self.sql, self.args).fetchone()
+            db.commit()  # D1 persists the minute claim before the separate batch.
             return row[0] if row else JsNull()
 
         async def run(self):
@@ -422,7 +436,7 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
                 row["prices"][0]["lastUpdatedAt"] = (t-timedelta(seconds=122 if kind=="old" else 1)).isoformat()
             return json.dumps({"data": data})
         return SimpleNamespace(status=429 if kind=="limit" else 200, redirected=False, text=body)
-    env = SimpleNamespace(INTRADAY_DB=SimpleNamespace(prepare=Statement), PRICES=SimpleNamespace(fetch=fetch))
+    env = SimpleNamespace(INTRADAY_DB=SimpleNamespace(prepare=Statement, batch=batch), PRICES=SimpleNamespace(fetch=fetch))
     def run():
         return asyncio.run(intraday_tick(env, lambda: t))
     def saved():
@@ -475,12 +489,36 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
         assert run() == "idle"
         assert intraday_report(saved())["as_of"] == t.isoformat()
         t += timedelta(minutes=1)
+    def journal():
+        return [(m, s, json.loads(p)) for m, s, p in db.execute(
+            "SELECT minute,status,payload FROM intraday_journal ORDER BY minute")]
+
+    assert len(journal()) == 3
+    for m, status_code, event in journal():
+        assert status_code == "recorded"
+        assert [b["interval_minutes"] for b in event["books"]] == [15, 60]
+        assert "prices" not in event and "data" not in event
+    prior = saved()
+    for fault in ("interrupt", "ack"):
+        with pytest.raises(RuntimeError):
+            run()
+        assert run() == "idle"
+        if fault == "interrupt":
+            assert saved() == prior and len(journal()) == 3
+        else:
+            assert saved() != prior and len(journal()) == 4
+            assert journal()[-1][0] == journal()[-2][0] + 2
+            assert journal()[-1][2]["as_of"] == saved()["report"]["as_of"]
+        t += timedelta(minutes=1)
+    fault = None
     prior = saved()
     for kind in ("old","timeout","limit"):
         assert run() == ("blocked" if kind=="limit" else "unavailable")
         assert saved() == prior
         t += timedelta(minutes=1)
-    assert run() == "idle" and len(calls)==6
+    assert run() == "idle" and len(calls)==8
+    assert [s for _, s, _ in journal()[4:]] == ["ineligible-marks", "timeout", "blocked"]
+    assert all(set(r) == {"started"} for _, _, r in journal()[4:])
     assert status()=="blocked" and saved()==prior
     dest = tmp_path/"private"
     assert intraday_worker([str(dest)]) == 0

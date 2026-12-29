@@ -163,6 +163,8 @@ class Default(WorkerEntrypoint):
         try:
             sql = "SELECT checkpoint FROM intraday WHERE id=1 AND mode='paper' AND status='recorded'"
             raw = await self.env.INTRADAY_DB.prepare(sql).first("checkpoint")
+            if not isinstance(raw, str):
+                return Response("{}", status=503, headers=headers)
             report = intraday_report(json.loads(raw))
             age = datetime.now(timezone.utc) - datetime.fromisoformat(report["as_of"])
             if 0 <= age.total_seconds() <= 300:

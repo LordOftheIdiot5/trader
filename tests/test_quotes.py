@@ -378,6 +378,9 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
     db.execute(INTRADAY_SCHEMA)
     db.execute("INSERT INTO intraday(id,mode) VALUES (1,'check')")
 
+    class JsNull:
+        """D1 null sentinel from the Python Workers bridge."""
+
     class Statement:
         def __init__(self, sql):
             self.sql = sql
@@ -389,7 +392,7 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
 
         async def first(self, key):
             row = db.execute(self.sql, self.args).fetchone()
-            return row[0] if row else None
+            return row[0] if row else JsNull()
 
         async def run(self):
             return SimpleNamespace(meta=SimpleNamespace(changes=db.execute(self.sql, self.args).rowcount))
@@ -401,6 +404,13 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
     async def fetch(url, redirect):
         assert url == "https://prices.internal/v1/marks" and redirect == "error"
         calls.append(t)
+        if kind == "broken-binding":
+            raise RuntimeError("sensitive detail")
+        if isinstance(kind, tuple):
+            code, payload = kind
+            async def mock_text():
+                return json.dumps(payload)
+            return SimpleNamespace(status=code, redirected=False, text=mock_text)
         async def body():
             if kind == "timeout":
                 raise asyncio.TimeoutError()
@@ -423,6 +433,41 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
         assert run() == "idle"
         t += timedelta(minutes=1)
     assert run() == "idle" and len(calls)==3 and saved() is None
+    def status():
+        return db.execute("SELECT status FROM intraday").fetchone()[0]
+
+    original = db.execute("SELECT diagnostics FROM intraday").fetchone()[0]
+    good = dict(status="fresh", ageSeconds=dict(BTC=1, ETH=2, SOL=3, XRP=1), at=t.isoformat())
+    for kind, expected in [
+        *(( (503, {"status": code}), code) for code in
+          ("not-configured","transport","provider-http","invalid-payload","invalid-quote","future","stale")),
+        ((503, {"status":"sensitive detail"}), "service-http"),
+        ((503, {"status":"stale","unexpected":"sensitive detail"}), "service-http"),
+        ((500, {"status":"stale"}), "service-http"),
+        ((200, {"status":"fresh"}), "invalid-response"),
+        ((200, dict(good, ageSeconds=dict(good["ageSeconds"], BTC=True))), "invalid-response"),
+        ((200, dict(good, ageSeconds=dict(good["ageSeconds"], BTC=121))), "diagnostic-age"),
+        ("broken-binding", "binding-transport"), ("timeout","timeout")
+    ]:
+        # Independent fixtures at the third and final allowed attempt.
+        db.execute("UPDATE intraday SET samples=2")
+        prior_calls = len(calls)
+        assert run() == "unavailable" and status() == expected
+        assert saved() is None and run() == "idle"
+        t += timedelta(minutes=1)
+        assert run() == "idle" and len(calls)==prior_calls+1
+        assert db.execute("SELECT diagnostics FROM intraday").fetchone()[0] == original
+    for code in (401,403,429):
+        db.execute("UPDATE intraday SET samples=0, mode='check'")
+        kind = (code, {"status":"sensitive detail"})
+        assert run() == "blocked" and status()=="blocked"
+        t += timedelta(minutes=1)
+        assert run()=="idle" and saved() is None
+    db.execute("UPDATE intraday SET samples=0, mode='check'")
+    kind="check"
+    assert run()=="checked" and saved() is None
+    t += timedelta(minutes=1)
+    calls.clear()
     db.execute("UPDATE intraday SET mode='paper'")
     kind = "paper"
     for _ in range(3):
@@ -435,7 +480,8 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
         assert run() == ("blocked" if kind=="limit" else "unavailable")
         assert saved() == prior
         t += timedelta(minutes=1)
-    assert run() == "idle" and len(calls)==9
+    assert run() == "idle" and len(calls)==6
+    assert status()=="blocked" and saved()==prior
     dest = tmp_path/"private"
     assert intraday_worker([str(dest)]) == 0
     assert not (dest/"trader"/"adapters"/"alpaca.py").exists()

@@ -390,61 +390,91 @@ async def intraday_tick(env, clock):
         "WHERE id=1 AND minute<? AND (mode='paper' OR (mode='check' AND samples<3)) "
         "RETURNING json_array(mode,diagnostics,checkpoint) AS prior"
     ).bind(minute, minute).first("prior")
-    if row is None:
+    # D1 first() returns JS null when no minute was claimed. Pyodide can
+    # represent that with a distinct sentinel instead of Python None.
+    if row is None or type(row).__name__ == "JsNull":
         return "idle"
     mode, diagnostics, saved = json.loads(row)
     async def stop(status):
         await db.prepare("UPDATE intraday SET status=?, mode=CASE WHEN ?='blocked' THEN 'off' "
                          "ELSE mode END WHERE id=1 AND minute=? AND mode=?").bind(
                              status, status, minute, mode).run()
-        return status
+        return "blocked" if status == "blocked" else "unavailable"
 
     async def request():
         response = await env.PRICES.fetch("https://prices.internal/v1/marks", redirect="error")
         if response.status in (401, 403, 429):
-            return None
-        if response.status != 200 or getattr(response, "redirected", True):
-            raise ValueError("Ineligible source")
-        return await response.text()
+            return "blocked", None
+        if getattr(response, "redirected", True):
+            return "redirect", None
+        if response.status == 200:
+            return None, await response.text()
+        if mode == "check" and response.status == 503:
+            # Only fixed private codes can reach D1. Never copy error text,
+            # provider payloads or unknown status strings into the ledger.
+            raw = await response.text()
+            if isinstance(raw, str) and len(raw) <= 256:
+                try:
+                    failure = json.loads(raw)
+                except ValueError:
+                    failure = None
+                for code in ("not-configured", "transport", "provider-http",
+                             "invalid-payload", "invalid-quote", "future", "stale"):
+                    if failure == {"status": code}:
+                        return code, None
+        return "service-http", None
 
+    stage = "invalid-checkpoint"
     try:
         state = json.loads(saved)
         if state is not None:
             intraday_report(state)
-        raw = await asyncio.wait_for(request(), 9)
-        if raw is None:
-            return await stop("blocked")
+        stage = "binding-transport"
+        error, raw = await asyncio.wait_for(request(), 9)
+        if error:
+            return await stop(error)
         received = clock()
-        if not start <= received <= start + timedelta(seconds=10) or len(raw) > 32768:
+        stage = "late-receipt"
+        if not start <= received <= start + timedelta(seconds=10):
             raise ValueError("Late receipt")
+        stage = "invalid-response"
+        if not isinstance(raw, str) or len(raw) > 32768:
+            raise ValueError("Invalid response")
         if mode == "check":
             result = json.loads(raw)
             ages = result["ageSeconds"]
             at = datetime.fromisoformat(result["at"])
-            if (result["status"] != "fresh" or at.tzinfo != timezone.utc or
-                    abs((received-at).total_seconds()) > 10 or
-                    set(ages) != {"BTC", "ETH", "SOL", "XRP"} or any(
-                    type(age) not in (float, int) or not math.isfinite(age) or
-                    not 0 <= age <= 120 for age in ages.values())):
+            if (set(result) != {"ageSeconds", "status", "at"} or
+                    result["status"] != "fresh" or at.tzinfo != timezone.utc or
+                    not isinstance(ages, dict) or set(ages) != {"BTC", "ETH", "SOL", "XRP"} or
+                    any(type(age) not in (float, int) or not math.isfinite(age) for age in ages.values())):
                 raise ValueError("Bad diagnostic")
+            stage = "diagnostic-age"
+            if abs((received-at).total_seconds()) > 10 or any(not 0 <= age <= 120 for age in ages.values()):
+                raise ValueError("Bad age")
+            stage = "invalid-checkpoint"
             samples = json.loads(diagnostics)
             samples.append(dict(at=at.isoformat(), ages=ages))
             diagnostics = json.dumps(samples[-3:], allow_nan=False)
             status = "checked"
         else:
+            stage = "ineligible-marks"
             rows = _alchemy_marks(raw, source="alchemy", now=received,
                                         decision_at=None,
                                         received_at=received, previous=state["observed"] if state else {})
             # The engine additionally checks each individual order's decision
             # against its own mark, even inside a complete four-asset batch.
+            stage = "paper-state"
             updated = intraday_step(state, rows, received)
             intraday_report(updated)
             saved = json.dumps(updated, separators=(",", ":"), allow_nan=False)
             if len(saved) > 131072:
                 raise ValueError("Checkpoint too large")
             status = "recorded"
+    except asyncio.TimeoutError:
+        return await stop("timeout")
     except Exception:
-        return await stop("unavailable")
+        return await stop(stage)
     write = await db.prepare("UPDATE intraday SET diagnostics=?,checkpoint=?,status=? "
                              "WHERE id=1 AND mode=? AND minute=? AND checkpoint=?").bind(
                                  diagnostics, saved, status, mode, minute, json.loads(row)[2]).run()

@@ -253,3 +253,38 @@ def committed_crypto_inputs(ledger, rows, as_of):
                     generatedAt=records[-1][1].isoformat(), assets=prices)
     trends = crypto_research(snapshot, as_of=as_of, observations=observations)
     return trends, complete, timely, tickers
+
+
+def volume_confirmations(ledger, rows, as_of):
+    """Research only. Require at least the previous 20-day average volume.
+
+    Use a replay-validated ledger. Missing or untimely evidence cannot be
+    scored as weak volume. These flags apply to entries only.
+    """
+    from datetime import timedelta
+    from ..benchmark import _TRIAL
+
+    _, _, timely, _ = committed_crypto_inputs(ledger, rows, as_of)
+    archive = {(r["asset_id"], r["utc_day"]): r for r in rows if r.get("asset_id") in _TRIAL}
+    result = {}
+    for i, (decision, marks) in enumerate(timely):
+        if decision is None or i < 20:
+            continue
+        observed = marks[0].observed
+        if decision > as_of or decision.date() != observed.date():
+            raise ValueError("Invalid decision time")
+        expected = {}
+        for offset, (_, batch) in enumerate(timely[i-20:i+1]):
+            for (asset, symbol), mark in zip(_TRIAL.items(), batch):
+                if (mark.observed != observed - timedelta(days=20-offset)
+                        or mark.symbol != symbol + "/USD" or mark.available > decision):
+                    raise ValueError("Mismatched volume window")
+                expected[asset, str(mark.observed.date())] = symbol, mark.price, mark.observed
+        ratios = _market_ratios((archive[key] for key in expected), expected, decision)
+        flags = {}
+        for asset, symbol in _TRIAL.items():
+            relative, turnover = ratios(asset)
+            flags[symbol + "/USD"] = (None if relative is None or turnover is None
+                                     else relative >= 1 and turnover > 0)
+        result[str(observed.date() - timedelta(days=1))] = flags
+    return result

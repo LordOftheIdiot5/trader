@@ -1001,6 +1001,115 @@ assert calls[0][0] is obj.env and calls[0][2] is worker.fetch
     assert subprocess.run(command, cwd=tmp_path, timeout=15, capture_output=True).returncode != 0
 
 
+def _drawdown_feed(n, price):
+    doc, now = _snapshot(n)
+    for coin in ("ethereum", "bitcoin", "solana"):
+        asset = doc["assets"][coin]
+        for index, row in enumerate(asset["days"][30:]):
+            row["close"] = (500 if not index else price) if coin == "ethereum" else 101
+        asset["latest"] = asset["days"][-1].copy()
+    return doc, now
+
+
+@pytest.mark.parametrize("before_costs, expected_fills, halted", [
+    (94999.99, 0, True), (95000, 0, True), (95001, 1, True), (95020, 2, False),
+])
+def test_crypto_account_stop_before_and_after_costs(cloud_trial, before_costs, expected_fills, halted):
+    from trader.state import _crypto_book
+
+    trial = cloud_trial
+    trial.unpause()
+    seed, original, _ = trial.state()
+    assert _cloud(trial, 30) == "duplicate"
+    assert trial.state() == (seed, original, 0)
+    first, _ = _drawdown_feed(31, None)
+    assert _cloud(trial, 31, source=_local_feed(first)) == "recorded"
+    prior = trial.receipt()
+    assert len(prior["pending"]) == 2
+    price = (before_costs - prior["cash"]) / prior["holdings"]["ETH/USD"]
+    doc, now = _drawdown_feed(32, price)
+    result = _cloud(trial, 32, source=_local_feed(doc))
+    assert result == ("halted" if halted else "recorded")
+    receipt = trial.receipt()
+    assert len(receipt["fills"]) == expected_fills
+    if not expected_fills:
+        assert receipt["equity"] == before_costs
+    assert receipt["halted"] is halted
+    assert not receipt["pending"]
+    assert trial.state()[2] == int(halted)
+    assert json.loads(trial.state()[1])[2][0] == json.loads(original)[2][0]
+    saved = trial.state()
+    report = _crypto_book(json.dumps(saved), now)
+    assert report["status"] == ("halted" if halted else "active")
+    assert report["equity"] == receipt["equity"]
+    assert trial.state() == saved
+    if halted:
+        with pytest.raises(ValueError, match="paused"):
+            _cloud(trial, 32, source=_local_feed(doc))
+        # Clearing the operational pause alone must never resume this trial.
+        trial.unpause()
+        before = trial.state()
+        with pytest.raises(ValueError, match="halt"):
+            _cloud(trial, 33, source=_local_feed(_drawdown_feed(33, price)[0]))
+        assert trial.state() == before
+    else:
+        assert _cloud(trial, 32, source=_local_feed(doc)) == "duplicate"
+        assert trial.state() == saved
+
+
+@pytest.mark.parametrize("problem", ["stale", "revised", "missing", "paused"])
+def test_unverified_drawdown_cannot_commit_or_cancel_orders(cloud_trial, problem):
+    trial = cloud_trial
+    trial.unpause()
+    first, _ = _drawdown_feed(31, None)
+    assert _cloud(trial, 31, source=_local_feed(first)) == "recorded"
+    doc, _ = _drawdown_feed(32, 1)
+    if problem == "stale":
+        doc = first
+    elif problem == "revised":
+        doc["assets"]["ethereum"]["days"][30]["close"] += 1
+    elif problem == "missing":
+        del doc["assets"]["bitcoin"]
+    else:
+        trial.db.execute("UPDATE paper_trial SET paused=1")
+    before = trial.state()
+    with pytest.raises(ValueError):
+        _cloud(trial, 32, source=_local_feed(doc))
+    assert trial.state() == before
+    assert len(trial.receipt()["pending"]) == 2
+
+
+def test_crypto_stop_uses_peak_and_keeps_stock_advance(cloud_trial, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from trader import benchmark
+    from trader.strategies import crossover
+
+    trial = cloud_trial
+    trial.unpause()
+    for n in (31, 32):
+        assert _cloud(trial, n, source=_local_feed(_drawdown_feed(n, 900)[0])) == "recorded"
+    peak = trial.receipt()["equity"]
+    assert peak > 105_000
+    doc, now = _drawdown_feed(33, 900)
+    eth = doc["assets"]["ethereum"]
+    eth["days"][-1]["close"] = eth["latest"]["close"] = 500
+    calls = []
+
+    async def stocks(*args):
+        calls.append(1)
+        return "recorded"
+
+    monkeypatch.setattr(crossover, "advance_stock_trial", stocks)
+    env = SimpleNamespace(TRIAL_DB=trial, STOCK_ENABLED="1", STOCK_DB=object(),
+                          STOCK_SOURCE=SimpleNamespace(fetch=object()))
+    with pytest.raises(RuntimeError, match="review: crypto$"):
+        asyncio.run(benchmark.scheduled_paper(env, now, _local_feed(doc)))
+    assert calls == [1] and trial.state()[2] == 1
+    assert 95_000 < trial.receipt()["equity"] < peak * .95
+    assert not trial.receipt()["fills"] and not trial.receipt()["pending"]
+
+
 def test_cloud_loss_stop_is_saved_with_the_receipt(cloud_trial):
     trial = cloud_trial
     trial.unpause()

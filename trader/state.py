@@ -333,8 +333,8 @@ def _stock_book(raw, now):
     _check(basis in ("unadjusted_last_trade", "official_close"))
     calendar, ids = state["calendar"], set(_OSLO)
     if basis == "official_close":
-        _check(calendar["id"] == "xosl-winter-2026-close" and calendar["from"] == "2026-11-13"
-               and calendar["through"] == "2027-01-31")
+        from .strategies.crossover import _close_calendar, _close_times
+        _check(calendar in (_close_calendar(), _close_calendar(legacy=True)))
     as_of = _oslo_day(now)
     if as_of > _date(calendar["through"]):
         return dict(status="stale", currency="NOK")
@@ -391,8 +391,8 @@ def _stock_book(raw, now):
             _check(k in outstanding)
             prior = outstanding.pop(k)
             if basis == "official_close":
-                _check(f["tradeAt"] == day + "T15:30:00Z"
-                       and stamp(decision) < stamp(day + "T13:00:00Z"))
+                cutoff, mark = _close_times(day)
+                _check(f["tradeAt"] == mark and stamp(decision) < cutoff)
             _check(all(prior[a] == f[a] for a in ("side", "quantity", "decisionAt"))
                    and stamp(decision) < stamp(f["tradeAt"]) <= at
                    and str(_oslo_day(stamp(f["tradeAt"]))) == day)

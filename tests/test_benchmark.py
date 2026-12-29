@@ -237,3 +237,65 @@ class TestOfflineHoldout:
             with pytest.raises(ValueError, match="risk_limit"):
                 evaluate_holdout(replace(plan, **limit), rows)
         assert evaluate_holdout(replace(plan,max_drawdown_pct=25),rows)["samples"] == 4
+
+
+def paper_preview(fixture, costs):
+    """Rebuild the frozen page series from its published hypothetical inputs."""
+    marks = fixture["marks"]
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    dates = tuple(start + timedelta(days=i) for i in range(len(marks)))
+    fee, spread, slippage, overhead = costs
+    plan = Holdout(("A", "B"), start - timedelta(days=1), dates, 10_000, 300,
+                   fee, spread, slippage, 100, 400, overhead)
+    rate = (fee + spread / 2 + slippage) / 10_000
+    cash, previous, rows = plan.capital, (0, 0), []
+    paths = {"strategy": [], "equal_weight": []}
+    for i, (at, prices) in enumerate(zip(dates, marks)):
+        units = tuple(fixture["units"][i // 7])
+        delta = [(n - old) * p for n, old, p in zip(units, previous, prices)]
+        cash -= sum(delta) + sum(map(abs, delta)) * rate + overhead
+        equity = cash + sum(n * p for n, p in zip(units, prices))
+        rows.append(EvaluationStep(
+            at, tuple(Mark(s, p, at, at) for s, p in zip(plan.symbols, prices)),
+            at - timedelta(minutes=1), "hold" if units == previous else "rebalance",
+            units, cash, equity, True,
+        ))
+        previous = units
+        if i == 0:
+            # evaluate_holdout requires two observations. Mark day one separately.
+            paths["strategy"].append(round(equity, 6))
+            paths["equal_weight"].append(round(plan.capital / (1 + rate), 6))
+        else:
+            report = evaluate_holdout(replace(plan, dates=dates[:i+1]), tuple(rows))
+            for name, path in paths.items():
+                path.append(round(report[name]["value"], 6))
+    score = report["strategy"]
+    assert report["short_sample"] and report["samples"] == 28 and report["excluded"] == 0
+    assert report["cash"]["value"] == plan.capital
+    return dict(paths, costs=costs, breakdown=[
+        round(score[k], 6) for k in ("fees", "spread", "slippage", "operating_cost")
+    ], max_drawdown=round(score["max_drawdown_pct"], 6))
+
+
+def test_static_paper_preview_matches_every_benchmark_mark():
+    from pathlib import Path
+
+    page = (Path(__file__).resolve().parents[1] / "site" / "index.html").read_text(encoding="utf-8")
+    data = json.loads(page.split('<script id="experiment" type="application/json">')[1]
+                      .split('</script>')[0])
+    assert len(data["marks"]) == 28 and len(data["units"]) == 4
+    for name, costs in {"Base": [5, 12, 4, 0.5], "Low": [1, 4, 1, 0.1],
+                        "Stress": [25, 60, 20, 3]}.items():
+        assert data["profiles"][name] == paper_preview(data, costs)
+    assert set(data["profiles"]) == {"Base", "Low", "Stress"}
+
+
+def test_static_paper_preview_keeps_runner_separate():
+    from pathlib import Path
+
+    page = (Path(__file__).resolve().parents[1] / "site" / "index.html").read_text(encoding="utf-8")
+    assert "Runner status unknown" in page and "Synthetic simulation" in page
+    assert "connect-src 'none'" in page and "form-action 'none'" in page
+    for forbidden in ("state.json", "fetch(", "XMLHttpRequest", "WebSocket", "sendBeacon",
+                      "EventSource", "<form", "https://", "halt_reason", "venues", "order_id"):
+        assert forbidden not in page

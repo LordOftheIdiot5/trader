@@ -1,215 +1,173 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>trader.nordl.dev</title>
-<meta name="description" content="Automated stock and crypto trading — live status, positions and risk limits.">
-<meta property="og:title" content="trader.nordl.dev">
-<meta property="og:url" content="https://trader.nordl.dev">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Paper lab · Nordl Trader</title>
+<meta name="description" content="Explore a synthetic trading experiment. Compare simulated returns, drawdown and costs against an equal-weight basket and cash.">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
-  <h1>trader<span class="dim">.nordl.dev</span></h1>
-  <p class="sub" id="mode">loading…</p>
-</header>
-
-<!-- Shown whenever the kill switch is engaged. Deliberately impossible to
-     miss: a halted bot that looks idle is how a halt goes unnoticed. -->
-<div id="halt" class="halt" hidden>
-  <strong>HALTED</strong>
-  <span id="haltReason"></span>
-</div>
-
-<main>
-  <section class="card">
-    <h2>Today</h2>
-    <div class="grid" id="today"></div>
-  </section>
-
-  <section class="card" id="benchmarkCard" hidden>
-    <h2>Versus doing nothing</h2>
-    <div class="grid" id="benchmark"></div>
-    <p class="empty" id="benchmarkCaveat"></p>
-  </section>
-
-  <section class="card">
-    <h2>Limits</h2>
-    <div class="grid" id="limits"></div>
-  </section>
-
-  <section class="card">
-    <h2>Venues</h2>
-    <div id="venues"></div>
-  </section>
-
-  <section class="card">
-    <h2>Recent activity</h2>
-    <ul id="activity" class="activity"></ul>
-    <p class="empty" id="activityEmpty" hidden>Nothing yet.</p>
+<a href="#lab" class="skip">Skip to paper lab</a>
+<header><nav aria-label="Sections">
+  <a class="brand" href="#lab" aria-label="Nordl Trader">
+    <svg width="43" height="43" viewBox="0 0 44 44" aria-hidden="true">
+      <circle cx="22" cy="22" r="17" stroke="currentColor" fill="none"/>
+      <path stroke="currentColor" d="M2 22h9m22 0h9M22 2v9m0 22v9"/>
+      <path fill="var(--mint)" d="M10 34l8-16 16-8-8 16z"/>
+      <path fill="var(--panel)" d="M21 21l10-8-8 10z"/>
+    </svg><span>NORDL<small>TRADER</small></span>
+  </a>
+  <a href="#lab">Paper lab</a><a href="#method">Method</a>
+  <button id="theme" aria-label="Switch color theme">Light mode</button>
+</nav></header>
+<main id="lab">
+  <div class="intro">
+    <div><div class="tag">Synthetic simulation</div><h1>Paper lab</h1>
+    <p>How much of a gain survives costs? Compare one fixed strategy with a passive basket and cash.</p></div>
+    <fieldset><legend>Trading costs</legend>
+      <div class="switch" id="costs"><button aria-pressed="false">Low</button><button aria-pressed="true">Base</button><button aria-pressed="false">Stress</button></div>
+    </fieldset>
+  </div>
+  <noscript>This offline comparison needs JavaScript to display the simulation.</noscript>
+  <div class="workspace">
+    <section aria-labelledby="performance">
+      <div class="heading"><h2 id="performance">Strategy performance</h2>
+        <div class="switch" id="metric" role="group" aria-label="Chart measure"><button aria-pressed="true">Return</button><button aria-pressed="false">Drawdown</button></div>
+      </div>
+      <div class="summary"><strong id="result">—</strong><span id="edge"></span></div>
+      <p class="muted">28 synthetic days · $10,000 starting value · USD</p>
+      <svg id="chart" role="img" aria-label="Strategy, equal-weight basket and cash by simulated day" aria-describedby="readout">
+        <defs><linearGradient id="wash" x1="0" x2="0" y1="0" y2="1"><stop stop-color="var(--mint)" stop-opacity=".24"/><stop offset="1" stop-color="var(--mint)" stop-opacity=".01"/></linearGradient></defs>
+        <g id="curves"></g><g id="probe"></g>
+      </svg>
+      <div class="scrub"><label for="day" id="dayLabel">Day 28</label>
+        <input type="range" id="day" min="1" max="28" value="28" aria-label="Inspect simulated day"></div>
+      <div id="readout" aria-live="polite"></div>
+    </section>
+    <aside>
+      <section aria-labelledby="end"><h2 id="end">Final values</h2>
+        <dl id="scores" aria-live="polite"></dl>
+        <p class="muted">Peak to trough, the strategy lost <strong id="loss"></strong> from its high.</p>
+      </section>
+      <section aria-labelledby="costTitle"><div class="heading"><h2 id="costTitle">Strategy costs</h2><strong id="total"></strong></div>
+        <dl id="breakdown"></dl><p class="muted" id="rates"></p>
+      </section>
+    </aside>
+  </div>
+  <div class="notice"><strong>Short sample</strong> These invented prices illustrate risk and costs. They provide no evidence of future performance.</div>
+  <section id="method">
+    <h2>How this experiment works</h2>
+    <div class="method">
+      <div><h3>Fixed positions</h3><p>Two fictional assets start at $100 each. The strategy uses preset quantities for four seven-day periods. Unspent cash earns no interest.</p></div>
+      <div><h3>Same prices, different choices</h3><p>The basket splits capital equally on day one and holds. Both portfolios pay fees, half the quoted spread and slippage when quantities change. Only the strategy pays daily operating costs.</p></div>
+      <div><h3>Reading the chart</h3><p>Return measures change from the starting value. Drawdown measures the fall from the highest value so far. Day 28 values use the final marks, with no simulated sale.</p></div>
+    </div>
+    <details><summary>Inspect daily prices and strategy quantities</summary>
+      <table><caption>Fictional assets A and B · Prices in USD</caption><thead><tr><th>Day</th><th>A price</th><th>B price</th><th>A units</th><th>B units</th></tr></thead><tbody id="marks"></tbody></table>
+    </details>
   </section>
 </main>
-
-<footer>
-  <p>Published from the engine. Read-only — this page holds no credentials and
-     cannot place orders.</p>
-  <p class="dim" id="generated"></p>
-</footer>
-
+<footer><span>Nordl Trader · Offline research</span><span>Runner status unknown · No live connection or orders</span></footer>
+<script id="experiment" type="application/json">{"marks":[[100,100],[102,98],[101,102],[105,100],[104,103],[109,102],[111,105],[107,107],[105,102],[109,99],[102,96],[100,92],[96,94],[95,90],[98,92],[96,97],[100,102],[101,107],[98,104],[105,109],[107,112],[110,109],[108,114],[113,112],[107,109],[109,110],[111,107],[109,106]],"units":[[65,25],[32,50],[23,57],[42,37]],"profiles":{"Base":{"strategy":[9986,10065.5,10100,10309.5,10319,10618.5,10823,10603.191,10288.691,10266.191,9891.691,9627.191,9598.691,9366.191,9559.402,9797.902,10174.402,10481.902,10241.402,10686.902,10903.402,10794.497,10894.997,11030.497,10666.997,10787.497,10759.997,10638.497],"equal_weight":[9985.022466,9985.022466,10134.797803,10234.648028,10334.498253,10534.198702,10783.824264,10683.974039,10334.498253,10384.423365,9885.172242,9585.621568,9485.771343,9236.145781,9485.771343,9635.54668,10084.872691,10384.423365,10084.872691,10683.974039,10933.599601,10933.599601,11083.374938,11233.150275,10783.824264,10933.599601,10883.674488,10733.899151],"costs":[5,12,4,0.5],"breakdown":[10.501,12.6012,8.4008,14],"max_drawdown":13.460307},"Low":{"strategy":[9996.3,10076.2,10111.1,10321,10330.9,10630.8,10835.7,10623.1176,10309.0176,10286.9176,9912.8176,9648.7176,9620.6176,9388.5176,9583.8072,9822.7072,10199.6072,10507.5072,10267.4072,10713.3072,10930.2072,10826.3992,10927.2992,11063.1992,10700.0992,10820.9992,10793.8992,10672.7992],"equal_weight":[9996.001599,9996.001599,10145.941623,10245.901639,10345.861655,10545.781687,10795.681727,10695.721711,10345.861655,10395.841663,9896.041583,9596.161535,9496.201519,9246.301479,9496.201519,9646.141543,10095.961615,10395.841663,10095.961615,10695.721711,10945.621751,10945.621751,11095.561775,11245.501799,10795.681727,10945.621751,10895.641743,10745.701719],"costs":[1,4,1,0.1],"breakdown":[2.1002,4.2004,2.1002,2.8],"max_drawdown":13.355689},"Stress":{"strategy":[9929.5,10006.5,10038.5,10245.5,10252.5,10549.5,10751.5,10491.955,10174.955,10149.955,9772.955,9505.955,9474.955,9239.955,9421.51,9657.51,10031.51,10336.51,10093.51,10536.51,10750.51,10613.485,10711.485,10844.485,10478.485,10596.485,10566.485,10442.485],"equal_weight":[9925.558313,9925.558313,10074.441687,10173.69727,10272.952854,10471.46402,10719.602978,10620.347395,10272.952854,10322.580645,9826.30273,9528.53598,9429.280397,9181.141439,9429.280397,9578.163772,10024.813896,10322.580645,10024.813896,10620.347395,10868.486352,10868.486352,11017.369727,11166.253102,10719.602978,10868.486352,10818.858561,10669.975186],"costs":[25,60,20,3],"breakdown":[52.505,63.006,42.004,84],"max_drawdown":14.058922}}}</script>
 <script>
-const $ = (id) => document.getElementById(id);
+"use strict";
+const byId = id => document.getElementById(id);
+const data = JSON.parse(byId("experiment").textContent);
+const names = ["Strategy", "Basket", "Cash"];
+const usd = new Intl.NumberFormat("en-US", {style:"currency", currency:"USD"});
+const money = n => usd.format(n);
+const pct = n => (n > 0 ? "+" : "") + n.toFixed(2) + "%";
+let scenario = "Base", metric = "Return", paths;
+const chart = byId("chart"), day = byId("day");
 
-const money = (value, currency = "USD") =>
-  value == null ? "—" : new Intl.NumberFormat("en-US", {
-    style: "currency", currency, maximumFractionDigits: 2,
-  }).format(value);
-
-function stat(label, value, tone) {
-  const cell = document.createElement("div");
-  cell.className = "stat" + (tone ? ` ${tone}` : "");
-  const l = document.createElement("span");
-  l.className = "label";
-  l.textContent = label;
-  const v = document.createElement("strong");
-  v.textContent = value;
-  cell.append(l, v);
-  return cell;
+function select(group, apply) {
+  const buttons = Array.from(byId(group).querySelectorAll("button"));
+  for (const b of buttons) b.onclick = () => {
+    buttons.forEach(item => item.setAttribute("aria-pressed", String(item === b)));
+    apply(b.textContent);
+    render();
+  };
 }
-
-function render(state) {
-  const risk = state.risk || {};
-  const limits = risk.limits || {};
-
-  $("mode").textContent =
-    `${Object.keys(state.venues || {}).join(" · ") || "no venues"} — updated ${
-      new Date(state.generated_at).toLocaleString()}`;
-  $("generated").textContent = `snapshot ${state.generated_at}`;
-
-  if (risk.halted) {
-    $("halt").hidden = false;
-    $("haltReason").textContent = risk.halt_reason || "";
-    document.body.classList.add("is-halted");
-  }
-
-  const pnl = risk.realised_pnl_today;
-  $("today").append(
-    stat("Orders", risk.orders_today ?? "—"),
-    stat("Notional", money(risk.notional_today)),
-    stat("Realised P&L", money(pnl), pnl == null ? "" : pnl < 0 ? "bad" : "good"),
-    stat("Day", risk.day || "—"),
-  );
-
-  $("limits").append(
-    stat("Max order", money(limits.max_order_notional)),
-    stat("Max daily", money(limits.max_daily_notional)),
-    stat("Max positions", limits.max_open_positions ?? "—"),
-    stat("Loss limit", money(limits.daily_loss_limit)),
-    stat("Shorting", limits.allow_short ? "enabled" : "disabled"),
-  );
-
-  const mark = state.benchmark;
-  if (mark && mark.available) {
-    $("benchmarkCard").hidden = false;
-    const excess = mark.excess_return_pct;
-    $("benchmark").append(
-      stat("Strategy", `${mark.strategy_return_pct >= 0 ? "+" : ""}${mark.strategy_return_pct}%`),
-      stat("Buy & hold", `${mark.buy_and_hold_return_pct >= 0 ? "+" : ""}${mark.buy_and_hold_return_pct}%`),
-      // The only figure that answers "was any of this worth doing".
-      stat("Difference", `${excess >= 0 ? "+" : ""}${excess}%`,
-           mark.meaningful ? (excess < 0 ? "bad" : "good") : ""),
-      stat("Running", `${mark.days_running}d`),
-    );
-    // A short sample is noise wearing a percentage sign. Say so on the page
-    // rather than letting a green number speak for itself.
-    $("benchmarkCaveat").textContent = mark.caveat || `Basket: ${mark.basket.join(", ")}`;
-  }
-
-  const venues = $("venues");
-  for (const [name, venue] of Object.entries(state.venues || {})) {
-    const block = document.createElement("div");
-    block.className = "venue";
-    const title = document.createElement("h3");
-    title.textContent = name;
-    if (!venue.reachable) {
-      title.append(Object.assign(document.createElement("span"),
-        { className: "pill bad", textContent: "unreachable" }));
-      block.append(title);
-      const why = document.createElement("p");
-      why.className = "empty";
-      why.textContent = venue.error || "no detail";
-      block.append(why);
-      venues.append(block);
-      continue;
-    }
-    block.append(title);
-
-    const row = document.createElement("div");
-    row.className = "grid";
-    row.append(stat("Cash", money(venue.cash)), stat("Equity", money(venue.equity)));
-    block.append(row);
-
-    const positions = Object.entries(venue.positions || {});
-    if (positions.length === 0) {
-      const flat = document.createElement("p");
-      flat.className = "empty";
-      flat.textContent = "No open positions.";
-      block.append(flat);
-    } else {
-      const table = document.createElement("table");
-      table.innerHTML =
-        "<thead><tr><th>Symbol</th><th>Qty</th><th>Avg price</th></tr></thead>";
-      const body = document.createElement("tbody");
-      for (const [symbol, position] of positions) {
-        const tr = document.createElement("tr");
-        for (const cell of [symbol, position.quantity, money(position.average_price)]) {
-          const td = document.createElement("td");
-          td.textContent = cell;
-          tr.append(td);
-        }
-        body.append(tr);
-      }
-      table.append(body);
-      block.append(table);
-    }
-    venues.append(block);
-  }
-
-  const activity = $("activity");
-  const entries = (state.recent || []).slice().reverse();
-  $("activityEmpty").hidden = entries.length > 0;
-  for (const entry of entries) {
-    const li = document.createElement("li");
-    li.className = `entry ${entry.kind}`;
-    const when = document.createElement("time");
-    when.textContent = new Date(entry.at).toLocaleTimeString();
-    const text = document.createElement("span");
-    if (entry.kind === "fill") {
-      text.textContent =
-        `${entry.side} ${entry.quantity} ${entry.symbol} @ ${entry.price} on ${entry.venue}`;
-    } else if (entry.kind === "rejected") {
-      text.textContent = `refused ${entry.side} ${entry.quantity} ${entry.symbol} — ${entry.reason}`;
-    } else {
-      text.textContent = entry.message || entry.kind;
-    }
-    li.append(when, text);
-    activity.append(li);
-  }
-}
-
-fetch("data/state.json", { cache: "no-store" })
-  .then((response) => {
-    if (!response.ok) throw new Error(`state.json returned ${response.status}`);
-    return response.json();
-  })
-  .then(render)
-  .catch((error) => {
-    // A dashboard that silently shows nothing is worse than one that says the
-    // feed is down: an idle bot and a broken publisher look identical.
-    $("mode").textContent = "Could not load state — the engine may not have published yet.";
-    $("mode").classList.add("bad");
-    console.warn(error);
+select("costs", value => scenario = value);
+select("metric", value => metric = value);
+byId("theme").onclick = () => {
+  const dark = document.documentElement.dataset.theme === "dark";
+  document.documentElement.dataset.theme = dark ? "light" : "dark";
+  byId("theme").textContent = dark ? "Dark mode" : "Light mode";
+};
+const intoRows = pairs => pairs.map(([name, value]) =>
+  "<div><dt>" + name + "</dt><dd>" + value + "</dd></div>").join("");
+function render() {
+  const sample = data.profiles[scenario];
+  const series = [sample.strategy, sample.equal_weight, data.marks.map(() => 10000)];
+  paths = series.map(values => {
+    let high = 10000;
+    return values.map(n => {
+      high = Math.max(high, n);
+      return metric === "Return" ? (n - 10000) / 100 : (n - high) / high * 100;
+    });
   });
+  const gap = (sample.strategy.at(-1) - sample.equal_weight.at(-1)) / 100;
+  byId("result").textContent = metric === "Return" ? pct(paths[0].at(-1)) : pct(-sample.max_drawdown);
+  byId("edge").textContent = metric === "Return"
+    ? Math.abs(gap).toFixed(2) + " percentage points " + (gap < 0 ? "behind" : "ahead of") + " the basket"
+    : "Largest decline from a previous peak";
+  byId("scores").innerHTML = intoRows(names.map((name, i) => [name, money(series[i].at(-1))]));
+  byId("loss").textContent = sample.max_drawdown.toFixed(2) + "%";
+  byId("total").textContent = money(sample.breakdown.reduce((a,b) => a+b));
+  byId("breakdown").innerHTML = intoRows(["Fees","Half-spread","Slippage","Operations"].map((name,i) =>
+    [name, money(sample.breakdown[i])]));
+  const [fee, spread, slip, daily] = sample.costs;
+  byId("rates").textContent = fee + " bp fee · " + spread + " bp spread · " + slip +
+    " bp slippage · " + money(daily) + "/day. One basis point is 0.01%.";
+  draw();
+}
+
+const left = 44, topPad = 18, right = 13;
+const x = i => left + (chart.clientWidth - left - right) * i / (day.max - 1);
+let y;
+function draw() {
+  const w = chart.clientWidth, h = chart.clientHeight - 30;
+  const bottom = metric === "Return" ? -10 : -20;
+  const top = metric === "Return" ? 15 : 0;
+  y = n => topPad + (top - n) / (top - bottom) * (h - topPad);
+  let svg = "";
+  for (let v = bottom; v <= top; v += 5) {
+    svg += '<path class="grid" d="M'+left+' '+y(v)+' H'+(w-right)+'"/><text x="0" y="'+(y(v)+4)+'">'+v+'%</text>';
+  }
+  for (const d of [1,7,14,21,28]) {
+    svg += '<text text-anchor="middle" x="'+x(d-1)+'" y="'+(h+23)+'">'+d+'</text>';
+  }
+  const line = path => path.map((n,i) => (i ? "L" : "M") + x(i) + " " + y(n)).join(" ");
+  svg += '<path fill="url(#wash)" d="'+line(paths[0])+' V'+h+' H'+left+' Z"/>';
+  for (const i of [2,1,0]) svg += '<path class="line s'+i+'" d="'+line(paths[i])+'"/>';
+  byId("curves").innerHTML = svg;
+  inspect();
+}
+function inspect() {
+  const i = day.valueAsNumber - 1;
+  byId("dayLabel").textContent = "Day " + day.value;
+  const guide = '<path class="guide" d="M'+x(i)+' '+topPad+' V'+(chart.clientHeight-30)+'"/>';
+  byId("probe").innerHTML = guide + paths.map((path,k) =>
+    '<circle class="s'+k+'" cx="'+x(i)+'" cy="'+y(path[i])+'" r="4"/>').join("");
+  byId("readout").innerHTML = names.map((name,k) =>
+    '<span class="s'+k+'">'+name+' <strong>'+pct(paths[k][i])+'</strong></span>').join("");
+  day.setAttribute("aria-valuetext", "Day "+day.value+", strategy "+metric.toLowerCase()+" "+pct(paths[0][i]));
+}
+day.oninput = inspect;
+chart.onpointerdown = event => {
+  day.value = 1 + Math.round((event.clientX - chart.getBoundingClientRect().left - left) * (day.max-1) /
+    (chart.clientWidth - left - right));
+  inspect();
+};
+byId("marks").innerHTML = data.marks.map(([a,b],i) => {
+  const cells = [i+1, money(a), money(b), ...data.units[Math.floor(i/7)]];
+  return "<tr>"+cells.map(v => "<td>"+v+"</td>").join("")+"</tr>";
+}).join("");
+render();
+new ResizeObserver(draw).observe(chart);
 </script>
 </body>
 </html>

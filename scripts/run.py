@@ -16,12 +16,62 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 _PAPER_WORKER = """from datetime import datetime, timezone
 from workers import WorkerEntrypoint, fetch
 from trader.benchmark import scheduled_paper
+from trader.state import capture_disclosures, record_research
 
 
 class Default(WorkerEntrypoint):
     async def scheduled(self, controller, *args):
-        await scheduled_paper(self.env, datetime.now(timezone.utc), fetch)
+        enabled = getattr(self.env, "PAPER_RESEARCH", None) == "1"
+        snapshot = await capture_disclosures(self.env) if enabled else None
+        try:
+            await scheduled_paper(self.env, datetime.now(timezone.utc), fetch)
+        except Exception:
+            # Preserve the original market error even if analysis also fails.
+            if enabled:
+                try:
+                    await record_research(self.env, datetime.now(timezone.utc), snapshot)
+                except Exception:
+                    pass
+            raise
+        if enabled:
+            await record_research(self.env, datetime.now(timezone.utc), snapshot)
 """
+
+_RESEARCH_INPUTS = r"""// Service binding only. No account state, caller SQL, URLs or date parameters.
+const sql = `SELECT asset_id, symbol, utc_day, observed_at, received_at, currency,
+ price, volume, market_cap FROM alchemy_history_observations
+ WHERE currency='USD' AND (asset_id,symbol) IN
+ (('bitcoin','BTC'),('ethereum','ETH'),('solana','SOL'),('xrp','XRP'))
+ AND utc_day BETWEEN date('now','-429 days') AND date('now')
+ ORDER BY utc_day, symbol LIMIT 1720`;
+export default {
+ async fetch(request, env) {
+  const url=new URL(request.url);
+  if (request.method!=="GET" || url.origin!=="https://inputs.internal" || url.search)
+   return new Response(null,{status:404});
+  const headers={"Cache-Control":"private, no-store"};
+  try {
+   if (url.pathname==="/history") {
+    const rows=await env.ARCHIVE.prepare(sql).all();
+    if(!rows.success || !Array.isArray(rows.results)) throw Error();
+    return Response.json(rows.results,{headers});
+   }
+   if (!/^\/data\/(company-(?:directory|intelligence)-v1|news-(?:store|universe)\/\d{4}-\d{2})\.json$/.test(url.pathname))
+    return new Response(null,{status:404});
+   const source=await fetch("https://stocks.nordl.dev"+url.pathname,{redirect:"error"});
+   if(source.status!==200 || source.redirected) throw Error();
+   const reader=source.body.getReader(), parts=[];
+   let size=0;
+   for (;;) {
+    const {value,done}=await reader.read();
+    if(done) break;
+    if((size+=value.byteLength)>6000000){await reader.cancel(); throw Error()}
+    parts.push(value);
+   }
+   return new Response(new Blob(parts),{headers});
+  } catch {return new Response(null,{status:503,headers})}
+ }
+};"""
 
 _PAPER_MODULES = (
     "trader/__init__.py", "trader/benchmark.py", "trader/risk.py",
@@ -29,6 +79,40 @@ _PAPER_MODULES = (
     "trader/adapters/paper.py", "trader/strategies/__init__.py",
     "trader/strategies/crossover.py",
 )
+
+
+def _research_modules(repo):
+    """Ship named offline definitions only. Keep quote and model clients out."""
+    import ast
+
+    modules = {
+        "trader/adapters/quotes.py": {
+            "_research_time", "_market_ratios", "crypto_research"},
+        "trader/desk/research.py": {
+            "IssuerReceipt", "_pin", "_check", "_public", "_listed_sources",
+            "_snapshot_counts", "audit_issuer_snapshot"},
+    }
+    if b"def private_research_pass(" in (repo/"trader/strategy.py").read_bytes():
+        modules["trader/adapters/quotes.py"].add("committed_crypto_inputs")
+        modules["trader/desk/research.py"].add("committed_issuer_counts")
+    yield "trader/desk/__init__.py", b"# Private paper analysis\n"
+    for name, allowed in modules.items():
+        path = repo/name
+        if path.resolve() != path or not path.is_file():
+            raise ValueError("Expected local analysis")
+        definitions = [node for node in ast.parse(path.read_bytes()).body
+                       if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+                       and node.name in allowed]
+        if len(definitions) != len(allowed) or {node.name for node in definitions} != allowed:
+            raise ValueError("Unexpected research definitions")
+        header = "from __future__ import annotations\nimport json\n"
+        if "/desk/" in name:
+            header += ("from dataclasses import dataclass\nfrom datetime import date, timedelta\n"
+                       "import hashlib, json, re\nfrom ..strategies.crossover import _OSLO, _utc\n"
+                       "from ..strategy import _issuer_counts, _research_fields, _research_public\n")
+        data = header + "\n\n".join(ast.unparse(d) for d in definitions) + "\n"
+        compile(data, name, "exec")
+        yield name, data.encode()
 
 
 def paper_worker(argv):
@@ -40,11 +124,12 @@ def paper_worker(argv):
     if target == repo or repo in target.parents:
         parser.error("Use a new directory outside this repository")
     sources = {}
-    for name in _PAPER_MODULES:
+    for name in (*_PAPER_MODULES, "trader/state.py"):
         path = repo / name
         if path.is_symlink() or path.resolve() != path or not path.is_file():
             parser.error("Expected a regular paper module")
         sources[name] = path.read_bytes()
+    sources.update(_research_modules(repo))
     target.mkdir(mode=0o700, exist_ok=False)
     for name, content in sources.items():
         (target / name).parent.mkdir(parents=True, exist_ok=True)
@@ -124,6 +209,45 @@ function table(head,rows,empty) {
   return `<table><thead><tr>${head.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>
     "<tr>"+row.map(v=>`<td>${v}</td>`).join("")+"</tr>").join("")}</tbody></table>`;
 }
+function research(b,c) {
+  const absent='<p class="note">Waiting for verified research for this session.</p>';
+  if (!b?.session || !["warming","active","halted"].includes(b.status)) return "";
+  try {
+    const r=b.research;
+    if(!r || r.session!==b.session || r.status!==b.status) return absent;
+    const rate=x=>{check(Number.isFinite(x));return x.toFixed(2)+"%"};
+    const count=x=>{check(Number.isSafeInteger(x)&&x>=0);return x};
+    let html="";
+    if(c==="USD") {
+      const t=r.trends;
+      check(t.through===b.session);
+      const rows=["BTC","ETH","SOL","XRP"].map(s=>{
+        const a=t.assets[s];
+        return [s,rate(a.trend_pct),a.relative_volume==null?"—":amount(a.relative_volume).toFixed(2)+"×",
+                a.turnover_pct==null?"—":rate(amount(a.turnover_pct))];
+      });
+      html='<h3>Market activity</h3>'+table(["Asset","Trend","Volume","Vol / cap"],rows)+
+        '<p class="note">10-day average vs 30-day average. Volume vs the previous 20 days. Vol / cap is daily volume divided by market cap. Alchemy · USD.</p>'+
+        '<p>'+count(r.timelyDays)+' consecutive timely closes · 30 for warm-up, then 2 to start comparing</p>';
+    } else {
+      const d=r.disclosures;
+      html='<h3>Company disclosures</h3><p class="note">'+(d?.status==="verified"?
+        count(d.events)+' verified events across '+count(d.matched)+' matching listings in the seven-day snapshot.':
+        'No complete verified snapshot at decision time. News coverage unknown.')+'</p>';
+    }
+    if(c==='USD') html+='<p class="note">The simulation stops at a 5% drawdown from peak equity, including losses on open positions.</p>';
+    const test=r.comparison;
+    html+='<h3>Strategy comparison</h3>';
+    if(test.status!=="ready") return html+'<p class="note">'+(test.status==="insufficient"?
+       'Building history. '+count(test.sessions)+' comparison sessions.':
+       'Waiting for complete time-stamped prices.')+'</p>';
+    const rules=[["sma_10_30","Trend"],["momentum_20","Momentum"],["breakout_20_10","Breakout"]];
+    return html+table(["Rule","Net","2× costs","Drawdown"],rules.map(([k,name])=>{
+      const a=test.rules[k];return [name,rate(a.net_pct),rate(a.stress_pct),rate(a.drawdown_pct)];
+    }))+'<p class="note">'+count(test.sessions)+' simulated sessions · simplified costs. '+
+       (test.insufficient_history?'Short sample. ':'')+'Research only. No automatic strategy changes.</p>';
+  } catch {return absent}
+}
 function body(b,c) {
   check(b?.currency===c && statusNames.has(b.status));
   const badge=`<span class="badge">${statusNames.get(b.status)}</span>`;
@@ -166,7 +290,7 @@ function body(b,c) {
 }
 function book(name,b,c) {
   let content;
-  try {content=body(b,c)} catch {content='<p class="empty">Report failed verification.</p>'}
+  try {content=body(b,c)+research(b,c)} catch {content='<p class="empty">Report failed verification.</p>'}
   return `<article id="${c}"><h2>${name} <small>${c}</small></h2>${content}</article>`;
 }
 function page(data) {
@@ -277,6 +401,8 @@ def owner_workers(argv):
         dest.parent.mkdir(exist_ok=True, parents=True)
         dest.write_bytes(content)
     (root / "internal/worker.py").write_bytes(_REPORT_SERVICE.encode())
+    (root / "inputs").mkdir()
+    (root / "inputs/worker.mjs").write_bytes(_RESEARCH_INPUTS.encode())
     (root / "owner").mkdir()
     (root / "owner/worker.mjs").write_bytes(_owner_source().encode())
     return 0

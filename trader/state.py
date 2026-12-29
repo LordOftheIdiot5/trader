@@ -454,9 +454,137 @@ async def owner_report(env, now):
             status = "invalid"
             report = (_stock_book if book == "stocks" else _crypto_book)(raw, now)
             json.dumps(report, allow_nan=False)
+            await _attach_research(env, book, report, now)
             result[book] = report
         except KeyError:
             result[book] = dict(status="incomplete", currency=currency)
         except Exception:
             result[book] = dict(status=status, currency=currency)
     return result
+
+
+# The daily Worker can write derived observations. The report service reads
+# only the row pinned to the verified ledger session. Both use separate SQL.
+_RESEARCH_WRITE = ("INSERT INTO paper_research(book,session,report) VALUES(?,?,?) "
+                   "ON CONFLICT(book,session) DO NOTHING")
+_RESEARCH_READ = "SELECT report FROM paper_research WHERE book=? AND session=?"
+
+
+async def _input(env, path, limit):
+    response = await env.INPUTS.fetch("https://inputs.internal/" + path, redirect="error")
+    _check(response.status == 200 and not getattr(response, "redirected", False))
+    text = await response.text()
+    _check(isinstance(text, str) and 0 < len(text) <= limit)
+    return text
+
+
+async def capture_disclosures(env):
+    """Capture the complete allowlisted public snapshot before a stock decision."""
+    if getattr(env, "STOCK_ENABLED", None) != "1":
+        return None
+    import asyncio
+    from .strategy import _research_fields
+
+    async def read():
+        from .desk.research import _pin
+        docs = []
+        for target in ("directory", "intelligence"):
+            raw = await _input(env, f"data/company-{target}-v1.json", 1_000_000)
+            docs.append(json.loads(raw, object_pairs_hook=_research_fields))
+        directory, feed = docs
+        day = datetime.now(timezone.utc).date()
+        _check(feed["throughDate"] == day.isoformat() and feed["truncated"] is False)
+        months = {day.strftime("%Y-%m"), (day-timedelta(days=6)).strftime("%Y-%m")}
+        sources = {}
+        for month in sorted(months, reverse=True):
+            for folder in ("news-universe", "news-store"):
+                name = f"{folder}/{month}.json"
+                content = (await _input(env, "data/"+name, 6_000_000)).encode()
+                _check(hashlib.sha256(content).hexdigest() == feed["inputs"][name]["sha256"])
+                sources[name] = content
+                _check(sum(map(len, sources.values())) <= 8_000_000)
+        stamp = datetime.now(timezone.utc).isoformat()
+        return directory, feed, sources, stamp, _pin([stamp, directory, feed])
+
+    try:
+        return await asyncio.wait_for(read(), timeout=12)
+    except Exception:
+        return None
+
+
+def _issuer_snapshot(snapshot, stock):
+    if snapshot and stock:
+        from .desk.research import IssuerReceipt, _pin
+        directory, feed, sources, stamp, digest = snapshot
+        decision = json.loads(stock)["log"][-1]
+        receipt = IssuerReceipt(_pin(decision), stamp, digest)
+        return dict(directory=directory, feed=feed, sources=sources, receipt=receipt)
+
+
+async def record_research(env, now, snapshot=None):
+    """Read only committed decisions. Analysis errors never retry a fill."""
+    import asyncio
+    from .strategy import private_research_pass
+    raw = {}
+    for market in _PAPER_BOOKS:
+        if market == "stocks" and getattr(env, "STOCK_ENABLED", None) != "1":
+            continue
+        try:
+            db = env.TRIAL_DB if market == "crypto" else env.STOCK_DB
+            raw[market] = await db.prepare(_OWNER_SQL[market]).first("envelope")
+        except Exception:
+            continue
+    try:
+        history = json.loads(await asyncio.wait_for(_input(env, "history", 1_200_000), timeout=10))
+        _check(isinstance(history, list) and len(history) <= 1720)
+    except Exception:
+        history = []
+    try:
+        snapshot = _issuer_snapshot(snapshot, raw.get("stocks"))
+    except Exception:
+        snapshot = None
+    try:
+        result = private_research_pass(as_of=now, crypto_rows=history,
+                                       crypto_envelope=raw.get("crypto"),
+                                       stock_envelope=raw.get("stocks"), issuer_snapshot=snapshot)
+        _check(result["mode"] == "research_only")
+    except Exception:
+        raise RuntimeError("Private research unavailable") from None
+    failed = False
+    for book in raw:
+        try:
+            analysis = result[book]
+            if analysis["status"] not in ("active", "warming", "halted"):
+                continue
+            if book == "crypto" and analysis["status"] == "halted":
+                continue
+            if book == "crypto" and (not history or not analysis.get("trends")):
+                failed = True
+                continue
+            session = analysis["session"]
+            _check(date.fromisoformat(session).isoformat() == session)
+            payload = json.dumps({"at": now.isoformat(), "book": book, "data": analysis},
+                                 allow_nan=False, separators=(",", ":"))
+            _check(len(payload) < 24000)
+            await env.TRIAL_DB.prepare(_RESEARCH_WRITE).bind(book, session, payload).run()
+        except Exception:
+            failed = True
+    if failed:
+        raise RuntimeError("Private research incomplete") from None
+
+
+async def _attach_research(env, book, report, now):
+    if not report.get("session") or getattr(env, "PAPER_RESEARCH", None) != "1":
+        return
+    try:
+        raw = await env.TRIAL_DB.prepare(_RESEARCH_READ).bind(book, report["session"]).first("report")
+        _check(isinstance(raw, str) and len(raw) < 24000)
+        entry = json.loads(raw)
+        data = entry["data"]
+        _check(entry["book"] == book and data["session"] == report["session"]
+               and data["status"] == report["status"]
+               and _utc(report["observedAt"]) <= _utc(entry["at"]) <= now)
+        json.dumps(data, allow_nan=False)
+        report["research"] = data
+    except Exception:
+        return

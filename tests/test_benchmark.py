@@ -979,11 +979,16 @@ def test_private_packaging_is_isolated_and_importable(tmp_path):
         "worker.py", "trader/__init__.py", "trader/benchmark.py", "trader/strategy.py",
         "trader/risk.py", "trader/adapters/__init__.py", "trader/adapters/base.py",
         "trader/adapters/paper.py", "trader/strategies/__init__.py", "trader/strategies/crossover.py",
+        "trader/state.py", "trader/desk/__init__.py", "trader/desk/research.py", "trader/adapters/quotes.py",
     }
     smoke = """
 import asyncio, sys, types
 sys.modules["workers"] = types.SimpleNamespace(WorkerEntrypoint=object, fetch=object())
 import worker
+from trader.desk import research
+from trader.adapters import quotes
+assert not hasattr(research,"gather") and not hasattr(quotes,"YahooQuotes")
+assert callable(research.audit_issuer_snapshot) and callable(quotes.crypto_research)
 from trader.adapters.paper import PaperVenue
 from trader.strategies.crossover import Crossover
 assert not hasattr(worker.Default, "fetch")
@@ -996,6 +1001,27 @@ obj = worker.Default()
 obj.env = object()
 asyncio.run(obj.scheduled(None))
 assert calls[0][0] is obj.env and calls[0][2] is worker.fetch
+events = []
+async def capture(env):
+    events.append("capture")
+    return 17
+async def ledger(env, now, fetch):
+    events.append("ledger")
+    raise RuntimeError("market gap")
+async def diagnostic(env, now, snapshot):
+    events.append(("diagnostic",snapshot))
+    raise ValueError("research failure")
+worker.capture_disclosures = capture
+worker.scheduled_paper = ledger
+worker.record_research = diagnostic
+obj.env = types.SimpleNamespace(PAPER_RESEARCH="1")
+try:
+    asyncio.run(obj.scheduled(None))
+except RuntimeError as error:
+    assert str(error) == "market gap"
+else:
+    raise AssertionError("Lost market failure")
+assert events == ["capture","ledger",("diagnostic",17)]
 """
     subprocess.run([sys.executable, "-B", "-S", "-c", smoke], check=True, cwd=package, timeout=15)
     assert subprocess.run(command, cwd=tmp_path, timeout=15, capture_output=True).returncode != 0
@@ -1218,6 +1244,17 @@ assert.ok(response.headers.get("content-security-policy").includes("sha256-"+dig
 for(const key of ["Buy SOL","Buy BTC","12 / 30","100,128.00","+0.128%","<svg","<circle","Full basket"])
   assert.ok(html.includes(key),key);
 assert.ok(!html.includes(email) && !html.includes("<script"));
+row.research={status:"active",session:row.session,timelyDays:16,
+ trends:{through:row.session,assets:Object.fromEntries(["BTC","ETH","SOL","XRP"].map(k=>
+ [k,{trend_pct:-0.7,relative_volume:0.81,turnover_pct:3.85}]))},comparison:{status:"insufficient",sessions:1}};
+data.stocks.research={status:"warming",session:data.stocks.session,disclosures:{status:"verified",events:0,matched:0},
+ comparison:{status:"unavailable",sessions:0}};
+const details=await (await request(ctx)).text();
+for(const text of ["Market activity","0.81×","3.85%","0 verified events","Building history. 1 comparison"])
+ assert.ok(details.includes(text),text);
+row.research.trends.assets.ETH.trend_pct="<script>";
+const badResearch=await (await request(ctx)).text();
+assert.ok(badResearch.includes("Waiting for verified research") && badResearch.includes("Buy BTC") && !badResearch.includes("<script>"));
 data.crypto.fills[0].symbol="<b>secret</b>";
 const failed=await (await request(ctx)).text();
 assert.ok(failed.includes("failed verification") && !failed.includes("secret") && failed.includes("12 / 30"));

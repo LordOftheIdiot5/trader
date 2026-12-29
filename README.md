@@ -1,26 +1,47 @@
-# trader.nordl.dev
+# Nordl Trader
 
-Automated trading across stocks (Alpaca) and crypto (any ccxt exchange), with
-a public dashboard and credentials that cannot move money off a venue.
+## Static paper lab at trader.nordl.dev
 
-Runs in paper mode by default. Nothing below places a real order until
-`mode: live` is set in `config.yaml`, deliberately.
+This local preview is an offline teaching experiment. The browser needs only
+`site/index.html` and `site/style.css`. It uses no VPS, account, live quote or
+runner heartbeat. A request to the site or a successful build proves nothing
+about the runner's status.
 
-## Why it is split in two
+The 28 fictional daily marks, fixed positions and three cost scenarios are
+embedded in the page. Each schedule begins on January 1 of a simulated year.
+The strategy changes quantities every seven days. The comparison basket buys
+equal values of A and B at the first mark, with costs paid from its budget.
+Cash earns no interest. The strategy pays a daily operating cost. All
+positions use end-of-day marks without exit charges. The page calculates
+returns and drawdowns relative to $10,000 and the running high. Its rounded
+chart data comes from the offline evaluator. To check the fixture against the
+benchmark, run `python -m pytest tests/test_benchmark.py` from the repository
+root in the test environment. Review any change to the fictional inputs and
+recompute the embedded profiles with the test helper `paper_preview`.
 
-The other `nordl.dev` projects are a single repo on GitHub Pages with an
-Actions cron. That pattern cannot work here. `stockwatch` only reads; a trader
-holds credentials, and Pages publishes everything in the repo. An API key in
-the page or in `data/` is world-readable the moment it deploys.
+### Static asset selection and rollback
 
-So:
+For an isolated Cloudflare preview, create a new empty staging directory
+outside the repository and copy only the two named regular files into its
+root. Verify the resulting allowlist is exactly `index.html` and `style.css`.
+Never publish the entire site directory, the raw data subdirectory, CNAME,
+engine, journals, configuration or tests. The existing GitHub Pages workflow
+uploads the entire site directory and is unsuitable for this preview. Leave it
+idle. No Worker, scheduled execution, credentials or domain changes are
+needed to review the two files locally.
 
-| Part | Where | Holds secrets |
-|---|---|---|
-| Engine, venue adapters, strategies | your VPS | yes, in `.env` |
-| Dashboard at `trader.nordl.dev` | GitHub Pages | no, ever |
+Test in both themes and narrow and wide viewports. Check that missing paths,
+including `/data/state.json`, cannot serve any stored state. Confirm that the
+only browser resource beyond the document is the local stylesheet. Do not
+point the public domain at a preview. If a separate release is approved,
+retain the last verified two-file version. Roll back to that version if a
+check fails, or withdraw the preview if there is no verified baseline.
 
-The VPS publishes a scrubbed `state.json`. The browser never sees a key.
+## Separate Python engine
+
+The remaining notes describe the existing independent engine and venue
+adapters. They are outside the scope of this static page. The lab never
+loads the engine or its published state.
 
 ## Trade but not withdraw
 

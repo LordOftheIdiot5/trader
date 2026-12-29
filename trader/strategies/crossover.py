@@ -399,3 +399,78 @@ async def advance_stock_trial(db, now, fetch):
         raise
     except Exception:
         raise ValueError("Stock paper trial unavailable") from None
+
+
+def official_close_history(snapshots, *, calendar, grant, now):
+    """Offline warm-up candidate from separately approved Stockwatch close files.
+
+    The caller supplies trusted policy and reviewed calendar independently of
+    the files. Only a contiguous suffix ending on the previous Oslo session
+    can seed indicators. Never translate closes into trades or fill orders.
+    """
+    _require(isinstance(now, datetime) and now.utcoffset() == timedelta(0))
+    today = _oslo_day(now)
+    if grant is None:
+        return {"status": "rights_required"}
+    _require(type(grant) is dict and set(grant) == {
+        "id", "validFrom", "validUntil", "privatePaper", "derivedRetention",
+        "calendarSha256", "instruments"})
+    _require(grant["id"] == "xosl-official-close-history-v1"
+             and grant["privatePaper"] is True and grant["derivedRetention"] is True
+             and grant["calendarSha256"] == _digest(calendar)
+             and grant["instruments"] == _OSLO)
+    first = _date(grant["validFrom"])
+    _require(first <= today <= _date(grant["validUntil"]))
+    window = _sessions(calendar, today)
+    allowed = [d for d in calendar["sessions"] if str(first) <= d < str(today)][-120:]
+    _require(type(snapshots) is list and len(snapshots) <= 120)
+    collected = {k: {} for k in _OSLO}
+    seen = set()
+    for raw in snapshots:
+        _require(type(raw) is str and len(raw) <= 1000000)
+        doc = json.loads(raw, object_pairs_hook=_unique)
+        _require(type(doc) is dict and type(doc.get("schemaVersion")) is int
+                 and doc["schemaVersion"] == 1 and doc.get("source") == "Euronext"
+                 and doc.get("sourceUrl") == "https://live.euronext.com/"
+                 and type(doc.get("rows")) is list and len(doc["rows"]) <= 2000)
+        session = doc["session"]
+        generated = _utc(doc["generated"])
+        _require(session in allowed and session not in seen and generated <= now
+                 and _oslo_day(generated) >= _date(session) and _oslo_day(generated) >= first)
+        # Conservative same-day cutoff, including early-close sessions.
+        _require(_oslo_day(generated) > _date(session) or _oslo_time(generated).hour >= 17)
+        seen.add(session)
+        listed = set()
+        for row in doc["rows"]:
+            _require(type(row) is dict)
+            key = row.get("listingId")
+            if key not in _OSLO:
+                _require(row.get("isin") not in _OSLO.values() or row.get("mic") != "XOSL")
+                continue
+            _require(key not in listed)
+            listed.add(key)
+            isin = _OSLO[key]
+            _require(row["isin"] == isin and row["mic"] == "XOSL" and row["currency"] == "NOK"
+                     and row["sourceUrl"] == f"https://live.euronext.com/en/product/equities/{isin}-XOSL"
+                     and not ({"lastTradeAt", "lastTradePrice", "officialClose", "sourceWindow"} & set(row))
+                     and row.get("priceStatus", "fresh") in ("fresh", "retained"))
+            # Older retained observations and embedded 'previous' values never fill a gap.
+            if row["date"] != session:
+                _require(row.get("priceStatus") == "retained" and _date(row["date"]) < _date(session))
+                continue
+            value = row["close"]
+            _require(type(value) in (int, float) and 0 < value < 1e12)
+            collected[key][session] = value
+    counts = {}
+    for k, history in collected.items():
+        counts[k] = 0
+        for day in reversed(allowed):
+            if day not in history:
+                break
+            counts[k] += 1
+    n = min(counts.values())
+    result = dict(status="ready" if n >= 30 else "warming" if n else "incomplete",
+                  basis="official_close", expected=window[-1], consecutive=counts)
+    if n >= 30:
+        result["warmup"] = [(d, {k: collected[k][d] for k in _OSLO}) for d in window]
+    return result

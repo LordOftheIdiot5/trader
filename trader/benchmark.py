@@ -888,3 +888,18 @@ async def scheduled_paper(env, now, fetch):
             failed.append("stocks")
     if failed:
         raise RuntimeError("Paper trial needs review: " + ", ".join(failed)) from None
+
+
+def score_volume_shadow(plan, reference, shadow):
+    """Score an additional research rule only against an identical USD sample."""
+    evaluate_holdout(plan, reference)
+    evaluate_holdout(plan, shadow)
+    _session_check(plan, reference, "USD")
+    decision = plan.training_end
+    for control, row in zip(reference, shadow, strict=True):
+        if (control.decision_at != decision or row.decision_at != decision
+                or row.at != control.at or row.marks != control.marks):
+            raise ValueError("mismatched_sample")
+        decision = control.at
+    return dict(base=_compare_case(plan, shadow, "USD", False),
+                stress=_compare_case(plan, shadow, "USD", True))

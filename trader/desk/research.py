@@ -170,6 +170,68 @@ def _listed_sources(feed, sources, start, seen):
             yield rel, doc["items"]
 
 
+def _daily_counts(feed, sources, start, seen, listings, signals):
+    """Accept the compact proof only with the independently captured v1 digest.
+
+    Stockwatch verifies the source rows before projection. Cross-check every
+    listed disclosure against the index, including issuers outside the pilot.
+    Unlisted evidence cannot count towards Oslo coverage.
+    """
+    name = "company-issuer-daily-v1.json"
+    _check(set(sources) == {name})
+    raw = sources[name]
+    _check(type(raw) is bytes and len(raw) <= 950000
+           and hashlib.sha256(raw).hexdigest() == feed["issuerDailySha256"])
+    proof = json.loads(raw, object_pairs_hook=_research_fields)
+    _check(_public(proof) and proof["truncated"] is False and type(proof["days"]) is list
+           and len(proof["days"]) == 7)
+    for k in ("schema", "generation", "payloadHash", "fromDate", "throughDate"):
+        _check(type(proof[k]) is type(feed[k]) and proof[k] == feed[k])
+    indexed, ids, locations, counts = {}, set(), set(), {}
+    for item in feed["items"]:
+        uid = item["id"]
+        _check(_public(item) and re.fullmatch("[0-9a-f]{32}", uid) and uid not in ids
+               and item["kind"] in ("issuer_disclosure", "named_mention"))
+        ids.add(uid)
+        if item["kind"] == "named_mention":
+            continue
+        if item["file"] == "unlisted-news-reviewed-n41.json":
+            _check(item["companyId"].startswith("unlisted:"))
+            continue
+        indexed[uid] = item
+    for offset, bucket in enumerate(proof["days"]):
+        day = (start + timedelta(days=offset)).isoformat()
+        block = bucket["listed"]
+        _check(_public(bucket) and bucket["date"] == day and set(block) == {"status", "items"}
+               and block["status"] == "available" and type(block["items"]) is list)
+        captures = {}
+        for prefix in ("news-store", "news-universe"):
+            rel = f"{prefix}/{day[:7]}.json"
+            meta = proof["inputs"][rel]
+            _check(set(meta) == {"status", "sourceDate", "sha256", "capturedAt"}
+                   and meta["status"] == "available" and re.fullmatch("[0-9a-f]{64}", meta["sha256"])
+                   and {k:v for k,v in meta.items() if k != "capturedAt"} == feed["inputs"][rel])
+            stamp = _utc(meta["capturedAt"])
+            _check(day <= meta["sourceDate"] == str(stamp.date()) and stamp <= seen)
+            captures[rel] = stamp
+        for record in block["items"]:
+            _check(set(record) == {"id","companyId","kind","published","topic","file","row","listingId"})
+            item = indexed.pop(record["id"])
+            _check({k:v for k,v in record.items() if k != "listingId"} == item)
+            ticker = record["listingId"]
+            rel, pos = record["file"], record["row"]
+            published = _utc(record["published"])
+            _check(type(item["row"]) is int and type(pos) is int and pos >= 0
+                   and (rel,pos) not in locations and type(record["companyId"]) is str
+                   and listings.get(ticker) == record["companyId"]
+                   and str(published.date()) == day and published <= captures[rel])
+            locations.add((rel,pos))
+            if ticker in signals:
+                counts[ticker] = counts.get(ticker, 0) + 1
+    _check(not indexed)
+    return counts
+
+
 def _snapshot_counts(directory, feed, sources, receipt, cutoff, signals):
     seen = _utc(receipt.captured_at)
     start = cutoff.date() - timedelta(days=6)
@@ -203,6 +265,8 @@ def _snapshot_counts(directory, feed, sources, receipt, cutoff, signals):
             listings[listing] = key if _public(company) else None
     _check(all(listings.get(k) == k for k in signals))
 
+    if "issuerDailySha256" in feed:
+        return _daily_counts(feed, sources, start, seen, listings, signals)
     docs = dict(_listed_sources(feed, sources, start, seen))
     ids, locations, expected = set(), set(), {}
     for item in feed["items"]:

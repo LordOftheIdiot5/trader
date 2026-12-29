@@ -496,6 +496,12 @@ async def capture_disclosures(env):
         _check(feed["throughDate"] == day.isoformat() and feed["truncated"] is False)
         months = {day.strftime("%Y-%m"), (day-timedelta(days=6)).strftime("%Y-%m")}
         sources = {}
+        if "issuerDailySha256" in feed:
+            name = "company-issuer-daily-v1.json"
+            content = (await _input(env, "data/"+name, 950000)).encode()
+            _check(hashlib.sha256(content).hexdigest() == feed["issuerDailySha256"])
+            sources[name] = content
+            months.clear()
         for month in sorted(months, reverse=True):
             for folder in ("news-universe", "news-store"):
                 name = f"{folder}/{month}.json"

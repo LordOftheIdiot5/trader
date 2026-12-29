@@ -360,6 +360,10 @@ def _contest_target(rule, series, owned, cash, whole):
 
 
 def simulate_contenders(plan, warmup, marks, *, currency):
+    return _simulate_rules(plan, warmup, marks, currency=currency)
+
+
+def _simulate_rules(plan, warmup, marks, *, currency, confirmations=None):
     """Reproduce three fixed long-only rules using the same offline inputs.
 
     Provide 30 complete warm-up tuples of Mark followed by one tuple per
@@ -384,7 +388,8 @@ def simulate_contenders(plan, warmup, marks, *, currency):
     _contest_dates(plan, warmup + marks, currency)
     rate = (plan.fee_bps + plan.spread_bps/2 + plan.slippage_bps) / 10000
     results = {}
-    for rule in _PAPER_RULES:
+    from datetime import timedelta
+    for rule in (_PAPER_RULES if confirmations is None else ("sma_10_30",)):
         history = [deque((m.price for m in series), maxlen=30) for series in zip(*warmup)]
         decision, cash = plan.training_end, plan.capital
         units = (0,) * len(plan.symbols)
@@ -392,6 +397,17 @@ def simulate_contenders(plan, warmup, marks, *, currency):
         for at, batch in zip(plan.dates, marks):
             target = tuple(_contest_target(rule, tuple(series), held, cash, currency == "NOK")
                            for series, held in zip(history, units))
+            if confirmations is not None:
+                # The signal was known at the preceding decision, never at fill time.
+                source = steps[-1].marks if steps else warmup[-1]
+                key = str(source[0].observed.date() - timedelta(days=1))
+                flags = confirmations.get(key)
+                if (currency != "USD" or decision.date() != source[0].observed.date()
+                        or type(flags) is not dict or set(flags) != set(plan.symbols)
+                        or any(type(v) is not bool for v in flags.values())):
+                    raise ValueError("Incomplete volume evidence")
+                target = tuple(q if held or flags[s] else 0
+                               for q, held, s in zip(target, units, plan.symbols))
             changes = [(qty-old)*m.price for qty, old, m in zip(target, units, batch)]
             cash -= sum(changes) + sum(map(abs, changes))*rate + plan.operating_cost_per_step
             equity = cash + sum(qty*m.price for qty, m in zip(target, batch))
@@ -412,7 +428,7 @@ def _comparison_status(status="unavailable"):
     return dict(status=status, sessions=0, insufficient_history=True, rules={})
 
 
-def _research_comparison(timely, symbols, now):
+def _research_comparison(timely, symbols, now, *, ledger=None, rows=()):
     from .benchmark import Holdout, evaluate_contenders
 
     if len(timely) < 32:
@@ -425,16 +441,32 @@ def _research_comparison(timely, symbols, now):
     runs = simulate_contenders(plan, warm, marks, currency="USD")
     report = evaluate_contenders(plan, runs, currency="USD", as_of=now)
     rules = {}
-    for name, result in report["strategies"].items():
+    def summary(result):
         base = result["base"]
         score = base["strategy"]
-        rules[name] = dict(net_pct=score["return_pct"],
+        return dict(net_pct=score["return_pct"],
                            stress_pct=result["stress"]["strategy"]["return_pct"],
                            drawdown_pct=score["max_drawdown_pct"],
                            turnover_pct=score["turnover_pct"],
                            passive_pct=base["small_basket"]["return_pct"],
                            round_trips=base["concentration"]["round_trips"])
-    return dict(status="ready", sessions=len(marks),
+    rules = {name: summary(item) for name, item in report["strategies"].items()}
+    experiment = dict(status="unavailable")
+    try:
+        from .adapters.quotes import volume_confirmations
+        from .benchmark import score_volume_shadow
+        flags = volume_confirmations(ledger, rows, now)
+        if type(flags) is not dict:
+            raise ValueError('Missing volume comparison')
+        shadow = _simulate_rules(plan, warm, marks, currency="USD",
+                                 confirmations=flags)["sma_10_30"]
+        metrics = summary(score_volume_shadow(plan, runs["sma_10_30"], shadow))
+        json.dumps(metrics, allow_nan=False)
+        experiment = dict(status="ready", **metrics)
+    except (ImportError, KeyError, TypeError, ValueError, ArithmeticError):
+        # Research evidence is optional. Keep the independently scored controls.
+        pass
+    return dict(status="ready", sessions=len(marks), volume_shadow=experiment,
                 insufficient_history=report["insufficient_history"], rules=rules)
 
 
@@ -462,7 +494,7 @@ def _crypto_diagnostics(envelope, rows, now):
     result.update(readyDays=count, timelyDays=len(timely), trends=trends,
                   dataStatus="ready" if count >= 30 else "incomplete" if rows else "unavailable")
     try:
-        comparison = _research_comparison(timely, symbols, now)
+        comparison = _research_comparison(timely, symbols, now, ledger=ledger, rows=rows)
         json.dumps(comparison, allow_nan=False)
         result["comparison"] = comparison
     except Exception:

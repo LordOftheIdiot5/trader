@@ -500,8 +500,110 @@ def test_private_inputs_whitelist(monkeypatch):
     if(r.status!==200 || (await r.json())[0].volume!==2)throw Error();
     const denied=await worker.fetch(new Request('https://inputs.internal/history',{method:'POST'}),env);
     if(denied.status!==404)throw Error();
+    globalThis.fetch=async url=>new Response("fixture");
+    const path="https://inputs.internal/data/company-issuer-daily-v1.json";
+    if((await worker.fetch(new Request(path),env)).status!==200) throw Error();
+    if((await worker.fetch(new Request(path+"?other=x"),env)).status!==404) throw Error();
     globalThis.fetch=async url=>new Response(new Uint8Array(6000001));
     const large=await worker.fetch(new Request('https://inputs.internal/data/news-store/2026-12.json'),env);
     if(large.status!==503)throw Error();
     """
     subprocess.run(["node", "--input-type=module"], input=code.encode(), check=True, timeout=15)
+
+
+def _daily_proof():
+    from datetime import date, timedelta
+    ticker = "ref:XOSL:EQNR"
+    common = dict(generation=8, payloadHash="a"*64)
+    directory = dict(**common, companies=[dict(id=ticker, listingIds=[ticker], kind="listed")])
+    start = date(2026,12,28)
+    item = dict(id="c"*32, companyId=ticker, file="news-store/2026-12.json", row=3,
+                kind="issuer_disclosure", topic="Other", published="2026-12-29T00:00:00Z")
+    inputs = {f"{prefix}/{month}.json":dict(status="available", sha256="a"*64,
+              sourceDate="2027-01-03") for month in ("2026-12","2027-01")
+              for prefix in ("news-store","news-universe")}
+    fields = dict(**common, schema=1, fromDate=str(start), throughDate="2027-01-03",truncated=False)
+    feed = dict(**fields, eligible=1, items=[item], inputs=inputs)
+    days = [dict(date=str(start+timedelta(days=i)),listed=dict(status="available",items=[]),
+                 unlisted=dict(status="unavailable")) for i in range(7)]
+    days[1]["listed"]["items"].append(dict(item,listingId=ticker))
+    proof = dict(**fields, days=days, inputs={k:dict(v,capturedAt="2027-01-03T08:00:00Z")
+                                            for k,v in inputs.items()})
+    return directory, feed, proof
+
+
+def test_compact_feed_counts_and_unknown():
+    import json, hashlib
+    from copy import deepcopy
+    from trader.desk.research import audit_issuer_snapshot, IssuerReceipt, _pin
+    ticker = "ref:XOSL:EQNR"
+    control = dict(mode="paper",signals={ticker:"buy"},decisionAt="2027-01-03T10:00:00Z")
+    stamp = "2027-01-03T09:00:00Z"
+    def verify(directory, feed, proof, corrupt=False):
+        raw = json.dumps(proof).encode()
+        feed["issuerDailySha256"] = hashlib.sha256(raw).hexdigest()
+        receipt = IssuerReceipt(_pin(control), stamp, _pin([stamp,directory,feed]))
+        sources = {"company-issuer-daily-v1.json":raw + (b" " if corrupt else b"")}
+        result = audit_issuer_snapshot(control,directory,feed,sources,receipt=receipt)
+        return result["comparison"][0]["events"]
+    case = _daily_proof()
+    assert verify(*case) == 1
+    assert verify(*case,corrupt=True) is None
+    for change in ("day","input","listed","omit","listing","time","digest","generation","partial","dup"):
+        directory,feed,proof = deepcopy(case)
+        day = proof["days"][1]
+        row = day["listed"]["items"][0]
+        meta = proof["inputs"]["news-store/2026-12.json"]
+        if change == "day": day["date"] = "2026-12-30"
+        if change == "input": del proof["inputs"]["news-universe/2027-01.json"]
+        if change == "listed": day["listed"] = {"status":"unavailable"}
+        if change == "omit": day["listed"]["items"].clear()
+        if change == "listing": row["listingId"] = "ref:XOSL:DNB"
+        if change == "time": meta["capturedAt"] = "2027-01-03T11:00:00Z"
+        if change == "digest": meta["sha256"] = "b"*64
+        if change == "generation": proof["generation"] += 1
+        if change == "partial": proof["truncated"] = True
+        if change == "dup": day["listed"]["items"].append(row)
+        assert verify(directory,feed,proof) is None, change
+    directory,feed,proof = case
+    feed.update(items=[],eligible=0)
+    proof["days"][1]["listed"]["items"].clear()
+    assert verify(directory,feed,proof) == 0
+
+def test_compact_snapshot_uses_only_pinned_companion(monkeypatch):
+    import asyncio, hashlib, json
+    from datetime import datetime as clock, timezone
+    from types import SimpleNamespace
+    from trader import state
+
+    class Clock(clock):
+        @classmethod
+        def now(cls, tz=None):
+            return clock(2027,1,3,9,tzinfo=timezone.utc)
+
+    monkeypatch.setattr(state, "datetime", Clock)
+    directory, feed, proof = _daily_proof()
+    payload = json.dumps(proof)
+    feed["issuerDailySha256"] = hashlib.sha256(payload.encode()).hexdigest()
+    fixtures = {"data/company-directory-v1.json":json.dumps(directory),
+                "data/company-intelligence-v1.json":json.dumps(feed),
+                "data/company-issuer-daily-v1.json":payload}
+    calls = []
+    async def get(env, path, limit):
+        calls.append(path)
+        return fixtures[path]
+    monkeypatch.setattr(state,"_input",get)
+    env = SimpleNamespace(STOCK_ENABLED="1")
+    def capture():
+        calls.clear()
+        result = asyncio.run(state.capture_disclosures(env))
+        assert calls == list(fixtures)
+        return result
+    snap = capture()
+    assert snap[2] == {"company-issuer-daily-v1.json":payload.encode()}
+    fixtures["data/company-issuer-daily-v1.json"] += " "
+    assert capture() is None
+    del fixtures["data/company-issuer-daily-v1.json"]
+    calls.clear()
+    assert asyncio.run(state.capture_disclosures(env)) is None
+    assert len(calls) == 3

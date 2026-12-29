@@ -226,3 +226,64 @@ def test_crypto_research_rejects_invalid_windows(problem):
         now = now.replace(tzinfo=None)
     with pytest.raises(ValueError):
         crypto_research(doc, as_of=now, observations=extra)
+
+
+def test_entry_confirmation_point_in_time(tmp_path):
+    import json
+    from copy import deepcopy
+    from datetime import timedelta
+    from tests.test_strategy import _committed_crypto_research
+    from trader.adapters.quotes import volume_confirmations
+
+    case = _committed_crypto_research(tmp_path)
+    ledger = json.loads(case["crypto_envelope"])[1]
+    rows, now = case["crypto_rows"], case["as_of"]
+    day = str(now.date() - timedelta(days=1))
+    original = deepcopy(rows)
+    before = volume_confirmations(ledger, rows, now)
+    assert rows == original
+    assert before[day] == {s + "/USD": True for s in ("BTC", "ETH", "SOL", "XRP")}
+    assert len(before) > 1
+    eth = sorted((r for r in rows if r["symbol"] == "ETH"), key=lambda r: r["utc_day"])
+    eth[-22]["volume"] = 1e6
+    eth[-1]["volume"] = 100
+    assert volume_confirmations(ledger, rows, now)[day]["ETH/USD"] is True
+    eth[-22]["volume"] = 100
+    for volume, cap, expected in [(99, 100, False), (0, 100, False), (100, 0, None),
+                                  (True, 10, None), (101, float("nan"), None), (None, 5, None)]:
+        eth[-1].update(volume=volume, market_cap=cap)
+        result = volume_confirmations(ledger, rows, now)
+        assert result.pop(day)["ETH/USD"] is expected
+        assert result == {k: v for k, v in before.items() if k != day}
+    eth[-1].update(volume=100, market_cap=100)
+    eth[-21]["volume"] = None
+    assert volume_confirmations(ledger, rows, now)[day]["ETH/USD"] is None
+
+
+@pytest.mark.parametrize("issue", ["gap", "late", "duplicate", "mismatch", "future"])
+def test_entry_confirmation_incomplete_history(tmp_path, issue):
+    import json
+    from datetime import timedelta
+    from tests.test_strategy import _committed_crypto_research
+    from trader.adapters.quotes import volume_confirmations
+
+    case = _committed_crypto_research(tmp_path)
+    ledger = json.loads(case["crypto_envelope"])[1]
+    rows, now = case["crypto_rows"], case["as_of"]
+    row = next(r for r in rows if r["symbol"] == "ETH"
+               and r["utc_day"] == str(now.date() - timedelta(days=1)))
+    if issue == "gap":
+        rows.remove(row)
+    elif issue == "late":
+        row["received_at"] = now.isoformat()
+    elif issue == "duplicate":
+        rows.append(row.copy())
+    elif issue == "mismatch":
+        row["price"] += 1
+    else:
+        row["received_at"] = (now + timedelta(seconds=1)).isoformat()
+    if issue in ("late", "gap"):
+        assert volume_confirmations(ledger, rows, now) == {}
+    else:
+        with pytest.raises(ValueError):
+            volume_confirmations(ledger, rows, now)

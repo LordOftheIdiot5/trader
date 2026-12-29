@@ -474,3 +474,64 @@ def official_close_history(snapshots, *, calendar, grant, now):
     if n >= 30:
         result["warmup"] = [(d, {k: collected[k][d] for k in _OSLO}) for d in window]
     return result
+
+
+def validate_oslo_history(raw, *, receipt_sha256, calendar, grant, now):
+    """Private indicator warm-up only. Supply the receipt digest independently
+    from a trusted collector. A file cannot attest to its own provenance.
+    """
+    if grant is None:
+        return {"status": "rights_required"}
+    try:
+        _require(type(now) is datetime and now.utcoffset() == timedelta(0))
+        today = _oslo_day(now)
+        _require(date(2026, 12, 29) <= today <= date(2027, 1, 31))
+        days = _sessions(calendar, today)
+        # The original calendar check only covers Dec/Jan. Check November too.
+        expected = []
+        day = date(2026, 11, 13)
+        while day < today:
+            if day.weekday() < 5 and str(day) not in _CLOSED:
+                expected.append(str(day))
+            day += timedelta(days=1)
+        _require(len(days) == 30 and days == expected[-30:])
+        _require(type(raw) is str and 0 < len(raw) <= 131072
+                 and hashlib.sha256(raw.encode()).hexdigest() == receipt_sha256)
+        batch = json.loads(raw, object_pairs_hook=_unique)
+        _require(type(batch) is dict and set(batch) == {"schemaVersion", "basis", "source", "listings"}
+                 and type(batch["schemaVersion"]) is int and batch["schemaVersion"] == 1
+                 and batch["basis"] == "official_close" and batch["source"] == "Euronext"
+                 and type(batch["listings"]) is list and len(batch["listings"]) == len(_OSLO))
+        rows = {day: [] for day in days}
+        remaining = dict(_OSLO)
+        times = []
+        for item in batch["listings"]:
+            _require(type(item) is dict and set(item) == {"listingId", "isin", "mic", "currency",
+                                                         "sourceUrl", "retrievedAt", "observations"})
+            key = item["listingId"]
+            isin = remaining.pop(key)
+            url = (f"https://live.euronext.com/en/ajax/AwlHistoricalPrice/getFullDownloadAjax/{isin}-XOSL?format=csv"
+                   f"&decimal_separator=.&date_form=d/m/Y&op=&adjusted=&base100=&startDate={days[0]}&endDate={days[-1]}")
+            _require(item["isin"] == isin and item["mic"] == "XOSL" and item["currency"] == "NOK"
+                     and item["sourceUrl"] == url)
+            stamp = _utc(item["retrievedAt"])
+            local = _oslo_time(stamp)
+            _require(stamp <= now and (str(local.date()) > days[-1] or
+                                      (str(local.date()) == days[-1] and local.hour >= 17)))
+            times.append(stamp)
+            observations = item["observations"]
+            _require(type(observations) is list and len(observations) == len(days))
+            for day, mark in zip(days, observations):
+                _require(type(mark) is dict and set(mark) == {"date", "close"} and mark["date"] == day)
+                rows[day].append(dict(listingId=key, isin=isin, mic="XOSL", currency="NOK", date=day,
+                                      close=mark["close"],
+                                      sourceUrl=f"https://live.euronext.com/en/product/equities/{isin}-XOSL"))
+        # All sessions become available together, never at a fictional earlier time.
+        generated = max(times).isoformat()
+        snapshots = [_json(dict(schemaVersion=1, source="Euronext", sourceUrl="https://live.euronext.com/",
+                                session=day, generated=generated, rows=rows[day])) for day in days]
+        result = official_close_history(snapshots, calendar=calendar, grant=grant, now=now)
+        _require(result["status"] == "ready" and len(result["warmup"]) == 30)
+        return dict(result, availableAt=generated, receiptSha256=receipt_sha256)
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError, AttributeError):
+        raise ValueError("Ineligible Oslo close history") from None

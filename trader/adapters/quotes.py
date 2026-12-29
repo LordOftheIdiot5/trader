@@ -188,3 +188,68 @@ def crypto_research(doc, *, as_of, observations=()):
                               drawdown_pct=worst, current_drawdown_pct=current,
                               relative_volume=relative, turnover_pct=turnover)
     return dict(mode="research_only", through=window[-1].isoformat(), breadth=breadth, assets=assets)
+
+
+def committed_crypto_inputs(ledger, rows, as_of):
+    """Join only matching stored rows. A backfill may describe today's trend
+    without being evidence of what a historical simulation could have seen.
+    Call only after the owner reader has validated and replayed this ledger.
+    """
+    from datetime import date, datetime, timedelta, timezone
+    from ..benchmark import _TRIAL, Mark
+
+    _, warm, days = json.loads(ledger)
+    records = [(day, None, json.loads(values)) for day, values in warm]
+    records.extend((day, _research_time(at), json.loads(values)) for day, at, values, _ in days)
+    if not isinstance(rows, (list, tuple)) or len(rows) > 2000:
+        raise ValueError("Expected bounded stored daily rows")
+    known = {}
+    for row in rows:
+        if type(row) is not dict:
+            raise ValueError("Unknown archive format")
+        key = row.get("asset_id")
+        if key not in _TRIAL:
+            if row.get("symbol") in _TRIAL.values():
+                raise ValueError("Conflicting asset")
+            continue
+        label = row["utc_day"]
+        if label != date.fromisoformat(label).isoformat() or (key, label) in known:
+            raise ValueError("Repeated or ambiguous day")
+        known[key, label] = row
+
+    tickers = tuple(s+"/USD" for s in _TRIAL.values())
+    prices = {a: dict(symbol=s, days=[]) for a, s in _TRIAL.items()}
+    observations, complete, timely = [], 0, []
+    for day, decision, values in records:
+        midnight = datetime.combine(date.fromisoformat(day)+timedelta(days=1),
+                                    datetime.min.time(), timezone.utc)
+        label = str(midnight.date())
+        batch = []
+        paired = True
+        for (asset, symbol), ticker in zip(_TRIAL.items(), tickers):
+            price = values[ticker]
+            bar = dict(day=day, close=price, asOf=label+"T00:00:00Z")
+            prices[asset]["days"].append(bar)
+            prices[asset]["latest"] = bar
+            match = known.get((asset, label))
+            if match is None:
+                paired = False
+                continue
+            seen = _research_time(match["received_at"])
+            if (not midnight <= seen <= as_of or _research_time(match["observed_at"]) != midnight
+                    or match["currency"] != "USD" or match["symbol"] != symbol
+                    or type(match["price"]) not in (float, int) or match["price"] != price):
+                raise ValueError("Archive and paper marks disagree")
+            observations.append(match)
+            if seen.date() == midnight.date() and (decision is None or seen <= decision):
+                batch.append(Mark(ticker, price, midnight, seen))
+        # Never bridge gaps or use an older, better-performing window.
+        complete = complete + 1 if paired else 0
+        if len(batch) == len(tickers):
+            timely.append((decision, tuple(batch)))
+        else:
+            timely.clear()
+    snapshot = dict(provider="Alchemy Prices API", schemaVersion=1, currency="USD", interval="1d",
+                    generatedAt=records[-1][1].isoformat(), assets=prices)
+    trends = crypto_research(snapshot, as_of=as_of, observations=observations)
+    return trends, complete, timely, tickers

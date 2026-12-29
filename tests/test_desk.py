@@ -754,3 +754,42 @@ def test_issuer_audit_compares_each_listing_and_skips_unrelated_private_company_
     rows = audit_issuer_snapshot(*args, receipt=pin)["comparison"]
     assert [(row["coverage"], row["research"]) for row in rows] == [("no_match", "hold"),
                                                                      ("matched", "include")]
+
+
+def test_private_pass_checks_oslo_decision_and_capture_independently():
+    import json
+    from tests.test_state import _private_stocks
+    from trader.strategy import private_research_pass
+    db, now = _private_stocks()
+    control = db.stored()["log"][-1]
+    seen = now.date().isoformat() + "T06:00:00Z"
+
+    def align(decision, directory, feed, docs):
+        from datetime import timedelta
+        decision.clear()
+        decision.update(control)
+        directory["companies"] = [dict(id=k, listingIds=[k], kind="listed")
+                                  for k in control["signals"]]
+        feed.update(fromDate=str(now.date()-timedelta(days=6)), throughDate=str(now.date()))
+        member = feed["items"][0]
+        doc = docs.pop(member["file"])
+        docs.clear()
+        member.update(published=seen, file="news-store/2027-01.json")
+        doc["items"][0].update(published=seen)
+        docs.update({member["file"]: doc, "news-universe/2027-01.json": {"items":[]}})
+
+    (_, directory, feed, raw), receipt = _audit_fixture(align, seen)
+    case = dict(as_of=now, crypto_rows=[], crypto_envelope="bad",
+                stock_envelope=json.dumps(db.stored()))
+    empty = private_research_pass(**case)
+    assert empty["stocks"]["disclosures"] == dict(status="unavailable", matched=None, events=None)
+    case["issuer_snapshot"] = dict(directory=directory, feed=feed, sources=raw, receipt=receipt)
+    result = private_research_pass(**case)
+    assert result["crypto"]["status"] == "invalid"
+    stock = result["stocks"]
+    assert stock["status"] == "active" and stock["session"] == control["session"]
+    assert stock["disclosures"] == dict(status="verified", matched=1, events=1)
+    assert stock["comparison"]["status"] == "unavailable"
+    assert "ref:XOSL" not in json.dumps(result)
+    raw["news-store/2027-01.json"] += b" "
+    assert private_research_pass(**case)["stocks"]["disclosures"]["events"] is None

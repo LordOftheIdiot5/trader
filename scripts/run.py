@@ -184,6 +184,26 @@ function day(s) {
     new Date(s).toISOString().slice(0,10)===s);
   return s;
 }
+function utcStamp(value) {
+  check(typeof value==="string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)$/.test(value));
+  day(value.slice(0,10));
+  const stamp=new Date(value).toISOString().slice(0,19);
+  check(stamp===value.slice(0,19));
+  return stamp.replace("T"," ")+" UTC";
+}
+function pendingRule(b,c) {
+  if (!b.nextSession) return c==="NOK"?"Waiting for the next verified Oslo session.":
+    "Waiting for the next completed daily close.";
+  const next=day(b.nextSession);
+  check(next>b.session);
+  if(c==="NOK") return "Next Oslo session · "+next+
+    ". Each order needs a verified last trade after its decision. Earlier trades leave it pending.";
+  const end=new Date(next+"T00:00:00Z");
+  check(end.getTime()===Date.parse(b.session+"T00:00:00Z")+86400000);
+  end.setUTCDate(end.getUTCDate()+1);
+  return "Waiting for the "+next+" daily close. The next run can use it after "+
+    end.toISOString().slice(0,10)+" 00:00 UTC once verified. Risk checks still apply.";
+}
 function metric(label,value) {return `<div><dt>${label}</dt><dd>${value}</dd></div>`;}
 function chart(rows,start) {
   if (rows.length<2) return '<p class="note">The curve starts with two recorded decisions.</p>';
@@ -257,7 +277,9 @@ function research(b,c) {
 }
 function body(b,c) {
   check(b?.currency===c && statusNames.has(b.status));
-  const badge=`<span class="badge">${statusNames.get(b.status)}</span>`;
+  const status=`<span class="badge">${c==="USD"?"Daily · ":""}${statusNames.get(b.status)}</span>`;
+  const badge=c==="USD"?'<div class="cadence">'+status+
+    '<span>Hourly · Not connected</span><span>15 min · Not connected</span></div>':status;
   const symbol=s=>{check(symbols[c].includes(s)); return s.split("/")[0]};
   const qty=q=>amount(q).toLocaleString("en-US",{maximumFractionDigits:8});
   const side=s=>{check(s==="buy"||s==="sell");return s==="buy"?"Buy":"Sell"};
@@ -272,8 +294,8 @@ function body(b,c) {
       paused:"The simulation is paused. Review the ledger before resuming.",
       incomplete:"A required session is missing. The gap must be verified."
     }[b.status]??"No verified result to display.")+' Performance is unknown.</div>';
-  const stamp=new Date(b.observedAt).toISOString().slice(0,16).replace("T"," ");
-  const updated=`<p class="note">Session ${day(b.session)} · Recorded ${stamp} UTC</p>`;
+  const stamp=utcStamp(b.observedAt);
+  const updated=`<p class="note">Session ${day(b.session)} · Recorded ${stamp}</p>`;
   if(b.status==="warming") {
     check(c==="NOK" && b.readiness.length===5);
     check(new Set(b.readiness.map(r=>symbol(r.symbol))).size===5 &&
@@ -287,17 +309,30 @@ function body(b,c) {
   check(b.start===100000 && b.sessions===b.history.length && b.sessions>0 &&
     b.history.at(-1).day===b.session && b.history.at(-1).equity===b.equity);
   const tickets=(orders,filled)=>table(
-    filled?["Filled","Order","Units","Fee"]:["Signal","Order","Units"],
-    [...orders].reverse().map(o=>[day(o.day),side(o.side)+" "+symbol(o.symbol),qty(o.quantity),
-      ...(filled?[cash(o.fee)]:[])]),filled?"No simulated fills yet.":"No pending orders.");
+    filled?["Filled","Order","Units","Fee"]:["Decision","Order","Units"],
+    [...orders].reverse().map(o=>{
+      const label=side(o.side)+" "+symbol(o.symbol);
+      if(filled) return [day(o.day),label,qty(o.quantity),cash(o.fee)];
+      const signal=day(o.day);
+      check(signal<=b.session);
+      const at=o.decisionAt??(signal===b.session?b.observedAt:null);
+      const time=at==null?"Time unavailable":utcStamp(at);
+      if (at!=null) check(Date.parse(at)<=Date.parse(b.observedAt));
+      return [time+'<br><span class="note">Signal · '+signal+'</span>',label,qty(o.quantity)];
+    }),filled?"No simulated fills yet.":"No pending orders.");
   check([b.pending,b.fills,b.signals,b.holdings,b.history].every(Array.isArray));
   const signals=b.signals.map(s=>[symbol(s.symbol),s.action==="hold"?"No new order":side(s.action),
     qty(b.holdings.find(h=>h.symbol===s.symbol)?.quantity??0)]);
   if (b.status==="halted") for(const h of b.holdings) signals.push([symbol(h.symbol),"Stopped",qty(h.quantity)]);
   const stop=b.status==="halted";
   check(!stop || b.pending.length===0);
+  const rejected=b.riskRejected??[];
+  check(Array.isArray(rejected) && (!rejected.length || c==="USD"));
+  const warning=rejected.length?'<div class="brief warning">Risk checks rejected '+
+    rejected.map(symbol).join(", ")+' this session. Those orders did not fill.</div>':"";
   const next=stop?"Risk stop engaged. New decisions are blocked until review.":
-    b.pending.length?"Waiting for the next eligible price. Pending orders have not filled.":
+    b.pending.length?pendingRule(b,c)+" Pending orders have not filled.":
+    rejected.length?"No orders pending.":
     b.fills.length?"No orders pending. Positions are checked at the next eligible session.":
     "No simulated fills yet. Waiting for an entry signal.";
   const last=b.history.at(-1);
@@ -305,7 +340,7 @@ function body(b,c) {
   const compare=c==="USD"?metric("vs 2% per asset",gap(last.smallBasket)):"";
   const prefix=c==="NOK"?"vs Oslo basket":"vs full basket";
   const preview=b.pending.map(o=>side(o.side)+" "+symbol(o.symbol)).join(" · ");
-  return `${badge}${updated}
+  return `${badge}${updated}${warning}
     <div class="brief${stop?" warning":""}">${preview||next}${preview?'<p class="note">'+next+'</p>':""}</div>
     <div class="value">${cash(b.equity)} <small>${c}</small></div>
     <strong>${pct((b.equity/b.start-1)*100)} net</strong> · ${b.sessions} decision${b.sessions===1?"":"s"}
@@ -405,6 +440,8 @@ td+td,th+th{padding-left:6px}
 .brief{margin:16px 0;padding:14px 16px;border-radius:10px;background:var(--bg);border-left:3px solid var(--mint)}
 .brief.warning{border-color:var(--gold)}
 .brief p{margin:4px 0 0}
+.cadence{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 14px;color:var(--muted);font-size:13px}
+.cadence span:not(.badge){border:1px solid var(--line);border-radius:6px;padding:5px 9px}
 .focus{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(145px,100%),1fr));gap:12px;margin:16px 0}
 .focus div{display:block;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
 .focus dt{font-size:13px}

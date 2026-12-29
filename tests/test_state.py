@@ -272,7 +272,9 @@ def test_owner_crypto_pending_then_filled(tmp_path):
     assert not first["fills"] and not first["holdings"] and not first["fees"]
     assert first["history"][0]["basket"] is None
     assert first["pending"] == [dict(day="2026-01-30", symbol="ETH/USD", side="buy",
-                                     quantity=db.receipt()["pending"][0][2])]
+                                     quantity=db.receipt()["pending"][0][2],
+                                     decisionAt=first["observedAt"])]
+    assert first["nextSession"] == "2026-01-31" and not first["riskRejected"]
     assert {"symbol": "ETH/USD", "action": "buy"} in first["signals"]
     db.db.execute("PRAGMA query_only=OFF")
     _cloud(db, 31)
@@ -282,11 +284,26 @@ def test_owner_crypto_pending_then_filled(tmp_path):
     assert report["costs"] > report["fees"] > 0 and report["drawdownPct"] > 0
     assert report["history"][-1]["smallBasket"] == db.receipt()["smallBasket"]
     assert report["history"][-1]["basket"] == db.receipt()["basket"]
-    assert report["fills"] == [{**first["pending"][0], "day": "2026-01-31",
-                                "fee": db.receipt()["fills"][0]["fee"]}]
+    assert report["fills"] == [dict(day="2026-01-31", symbol="ETH/USD", side="buy",
+                                    quantity=first["pending"][0]["quantity"],
+                                    fee=db.receipt()["fills"][0]["fee"])]
+    assert report["nextSession"] is None and not report["riskRejected"]
     assert set(report["holdings"][0]) == {"symbol", "quantity"}
     assert all(secret not in json.dumps(result) for secret in
                ("ledger", "seed", "close", "price", "asOf", "sourceSha256"))
+
+
+def test_owner_reports_verified_risk_refusal_without_a_fill(tmp_path):
+    from tests.test_benchmark import _cloud, _local_feed, _snapshot
+
+    db, _ = _private_trial(tmp_path)
+    doc, now = _snapshot(31)
+    eth = doc["assets"]["ethereum"]
+    eth["days"][-1]["close"] = eth["latest"]["close"] = 1500
+    assert _cloud(db, source=_local_feed(doc)) == "recorded"
+    book = _owner(now, db)["crypto"]
+    assert book["riskRejected"] == ["ETH/USD"]
+    assert not book["fills"] and not book["fees"]
 
 
 def test_owner_missing_paused_stale_and_replay(tmp_path):
@@ -334,6 +351,9 @@ def test_owner_separates_warmup_and_stock_receipts():
     db, now = _private_stocks(30)
     first = _owner(now, stocks=db)["stocks"]
     assert len(first["pending"]) == 5 and not first["fills"]
+    assert all(o["decisionAt"] == first["observedAt"] for o in first["pending"])
+    calendar = db.stored()["state"]["calendar"]["sessions"]
+    assert first["nextSession"] == calendar[calendar.index(first["session"]) + 1]
     assert first["sessions"] == 1 and first["history"][-1]["basket"] is None
     db, now = _private_stocks()
     book = _owner(now, stocks=db)["stocks"]

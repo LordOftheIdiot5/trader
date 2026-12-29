@@ -262,7 +262,8 @@ def _max_drawdown(history):
     return drawdown
 
 
-def _book(currency, row, at, history, pending, fills, holdings, signals, costs, readiness):
+def _book(currency, row, at, history, pending, fills, holdings, signals, costs, readiness,
+          *, next_session=None, rejected=()):
     status = "halted" if row["halted"] else "active" if history else "warming"
     return dict(currency=currency, status=status, start=100000,
                 session=row["session"] if currency == "NOK" else row["day"],
@@ -273,7 +274,8 @@ def _book(currency, row, at, history, pending, fills, holdings, signals, costs, 
                 fills=fills, holdings=[dict(symbol=k, quantity=_amount(q))
                                        for k, q in sorted(holdings.items())],
                 signals=[dict(symbol=k, action=v) for k, v in sorted(signals.items())],
-                readiness=readiness)
+                readiness=readiness, nextSession=next_session if pending else None,
+                riskRejected=list(rejected))
 
 
 def _crypto_book(raw, now):
@@ -306,10 +308,12 @@ def _crypto_book(raw, now):
                               quantity=_amount(f["quantity"]), fee=f["fee"]))
     pending, signals = [], {s+"/USD": "hold" for s in _TRIAL.values()}
     for symbol, side, qty in current["pending"]:
-        pending.append(dict(day=str(cutoff), symbol=symbol, side=side, quantity=_amount(qty)))
+        pending.append(dict(day=str(cutoff), symbol=symbol, side=side, quantity=_amount(qty),
+                            decisionAt=_utc(current["savedUTC"]).isoformat()))
         signals[symbol] = side
     return _book("USD", current, _utc(current["savedUTC"]), history, pending, fills,
-                 current["holdings"], {} if current["halted"] else signals, costs, [])
+                 current["holdings"], {} if current["halted"] else signals, costs, [],
+                 next_session=str(cutoff + timedelta(days=1)), rejected=current["rejected"])
 
 
 def _stock_book(raw, now):
@@ -430,10 +434,14 @@ def _stock_book(raw, now):
         prev = row
     if not state["halted"] and state["session"] != window[-1]:
         return dict(status="stale", currency="NOK")
-    pending = [dict(day=dated[o["decisionAt"]], **order(k, o)) for k, o in outstanding.items()]
+    # A late Oslo order can carry over. Keep its original time even after a new decision.
+    pending = [dict(day=dated[o["decisionAt"]], decisionAt=stamp(o["decisionAt"]).isoformat(),
+                    **order(k, o)) for k, o in outstanding.items()]
+    sessions = calendar["sessions"]
     return _book("NOK", state, at, history, pending, fills, {symbol(k): v for k, v in held.items()},
                  {symbol(k): v for k, v in signals.items()}, state["costs"],
-                 [dict(symbol=symbol(k), sessions=n) for k, n in sorted(counts.items())])
+                 [dict(symbol=symbol(k), sessions=n) for k, n in sorted(counts.items())],
+                 next_session=sessions[pos+1] if pos+1 < len(sessions) else None)
 
 
 async def owner_report(env, now):

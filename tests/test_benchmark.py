@@ -1208,7 +1208,7 @@ const host = "https://paper.nordl.dev/";
 const email = "trial@example.invalid";
 const ctx = {access:{aud:"owner",getIdentity:async()=>({email})}};
 const row = {status:"active",currency:"USD",start:100000,equity:100128,cash:98000,
-  session:"2026-12-28",observedAt:"2026-12-29T10:00:00Z",fees:2,costs:4,
+  session:"2026-12-28",observedAt:"2026-12-29T10:00:00Z",nextSession:"2026-12-29",fees:2,costs:4,
   drawdownPct:0,sessions:2,pending:[{side:"buy",symbol:"SOL/USD",day:"2026-12-28",quantity:3}],
   signals:[{symbol:"BTC/USD",action:"hold"}], holdings:[{symbol:"BTC/USD",quantity:0.05}],
   fills:[{side:"buy",symbol:"BTC/USD",quantity:0.05,day:"2026-12-28",fee:2}],
@@ -1247,9 +1247,26 @@ assert.ok(!html.includes(email) && !html.includes("<script"));
 for(const label of ["+0.112 pp","-0.072 pp","Session history","18 more eligible sessions",
                     "Pending orders have not filled","Estimated slippage"])
   assert.ok(html.includes(label),label);
+for(const label of ["Daily · Tracking","Hourly · Not connected","15 min · Not connected",
+  "2026-12-29 10:00:00 UTC","Signal · 2026-12-28","2026-12-29 daily close","2026-12-30 00:00 UTC"])
+  assert.ok(html.includes(label),label);
 data.crypto={...row,status:"halted",pending:[],signals:[]};
 assert.ok((await (await request(ctx)).text()).includes("Risk stop engaged"));
+data.crypto={...row,pending:[],riskRejected:["ETH/USD"]};
+assert.ok((await (await request(ctx)).text()).includes("Risk checks rejected ETH this session"));
+for(const bad of [{riskRejected:["<script>"]},{nextSession:"2026-12-28"},{nextSession:"2026-12-30"},
+  {pending:[{...row.pending[0],decisionAt:"2026-12-30T03:00:00Z"}]}]){
+  data.crypto={...row,...bad};
+  const result=await (await request(ctx)).text();
+  assert.ok(result.includes("Report failed verification")&&!result.includes("<script>"));
+}
 data.crypto=row;
+const warming=data.stocks;
+data.stocks={...row,currency:"NOK",holdings:[],signals:[],fills:[],pending:[
+  {symbol:"DNB",side:"buy",day:"2026-12-23",decisionAt:"2026-12-28T16:10:40+00:00",quantity:5}]};
+const carried=await (await request(ctx)).text();
+assert.ok(carried.includes("Next Oslo session · 2026-12-29")&&carried.includes("2026-12-28 16:10:40 UTC"));
+data.stocks=warming;
 const ready=data.stocks.readiness;
 data.stocks.readiness=[ready[0],...ready.slice(0,4)];
 assert.ok((await (await request(ctx)).text()).includes("Report failed verification"));

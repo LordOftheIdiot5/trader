@@ -73,14 +73,63 @@ before continuing. Never reset a failed trial to improve the result. Place
 `var/forward-paper/HALT` to pause. Keep independent backups, since a local
 database cannot detect replacement of the entire ledger with an older copy.
 
-### Cloudflare option for later review
+### Private Cloudflare candidate
 
-Keep the static page independent. A future scheduled Worker could validate
-completed observations and serialize each day's transition in one Durable
-Object with SQLite storage. Compare against this evaluator on the same
-fixtures before activation. Keep the journal private, expose only reviewed
-aggregates and never bind exchange credentials. The local command does not
-provision that service or publish any results.
+Run `python -B -S scripts/run.py paper-worker /private/new-build` to create
+a **new empty destination** outside this repository. Review the ten files.
+The entry point is `worker.py`. The nine package files are the paper model,
+benchmark and their local dependencies. No general runner, venue factory,
+public site, credentials or trial data belong in this directory. Build it in
+a private location. The command does not deploy, configure bindings or add
+a schedule.
+
+After separate release and operational approval, use a dedicated D1 database
+bound as `TRIAL_DB` for the crypto experiment. Disable public routes,
+workers.dev and previews. There is no HTTP handler. The scheduled handler
+reads only `https://crypto.nordl.dev/api/daily-prices`, refuses redirects and
+expects 30 consecutive completed UTC daily observations ending yesterday.
+Invoke after publication, leaving time for a same-day retry. It never creates
+a new trial or inserts synthetic history.
+
+#### Transfer the original decision once
+
+1. Stop any other writer. Keep an independent private backup of the unpaused
+   TRADER6 ledger. In the local Python environment use
+   `trader.benchmark.export_paper_seed(path)` with a Path to that SQLite file.
+   It opens the database read-only, checks the original checkpoint and replays
+   every decision. Its two return values are private. Never print them, commit
+   them or bundle them with the Worker.
+2. Compare the first saved UTC timestamp, ETH quantity and complete original
+   receipt with the approved independent copy. The export verifies one
+   pending ETH buy and zero first-day fills. It cannot authenticate the
+   operator's choice of the source database.
+3. Using an authorized private migration process, create the singleton table
+   with `TRIAL_SCHEMA` and bind the returned pair to `TRIAL_IMPORT` in order.
+   This inserts once in paused mode. An existing trial must never be replaced.
+   Compare both columns byte for byte with the private export. Before enabling
+   any schedule, test a separate isolated copy with the same input in both
+   runtimes, including repeated runs and the first eligible close. Confirm
+   matching fills, cash, costs, pending quantities, pauses and passive baskets.
+4. Only after verification, authorize one writer and unpause the existing row.
+   To stop, disable execution and set `paused=1`. Retain the ledger when
+   reverting the Worker. Never restart an earlier local copy in parallel.
+
+The original decision digest remains pinned. Each successful advance swaps
+the entire checked history and pause flag in a single conditional update.
+Concurrent requests cannot overwrite a changed ledger. An ambiguous write
+can be retried with the same daily file. The handler stops on missing or
+revised observations, clock rollback, missing state or a loss stop. Investigate
+instead of filling gaps retrospectively. Review storage and runtime before
+400 receipts or 750,000 serialized characters. Earlier limits may apply on a
+specific account. A checksum detects accidental changes but cannot establish
+that the whole database was never replaced. Keep independent private backups.
+
+Stocks are disabled by default. A separately reviewed stock package would
+require `STOCK_ENABLED` equal to the string `1`, its own `STOCK_DB`, and
+the dedicated `STOCK_SOURCE` service binding. The two paths fail independently.
+The aggregate error names only the affected trial. It carries no private
+journal or exception details. A successful scheduled event alone provides
+no evidence of a new position. Verify the dated receipt in restricted storage.
 
 ## Separate Python engine
 

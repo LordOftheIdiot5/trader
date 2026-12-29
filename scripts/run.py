@@ -24,6 +24,51 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# This source is the only Worker entry point. scripts/run.py is never bundled.
+_PAPER_WORKER = """from datetime import datetime, timezone
+from workers import WorkerEntrypoint, fetch
+from trader.benchmark import scheduled_paper
+
+
+class Default(WorkerEntrypoint):
+    async def scheduled(self, controller, *args):
+        await scheduled_paper(self.env, datetime.now(timezone.utc), fetch)
+"""
+
+_PAPER_MODULES = (
+    "trader/__init__.py", "trader/benchmark.py", "trader/risk.py",
+    "trader/strategy.py", "trader/adapters/__init__.py", "trader/adapters/base.py",
+    "trader/adapters/paper.py", "trader/strategies/__init__.py",
+    "trader/strategies/crossover.py",
+)
+
+
+def paper_worker(argv):
+    """Create a fresh source directory offline. No cloud access or live adapters."""
+    parser = argparse.ArgumentParser(prog="run.py paper-worker", allow_abbrev=False)
+    parser.add_argument("destination", type=Path)
+    target = parser.parse_args(argv).destination.resolve()
+    repo = Path(__file__).resolve().parent.parent
+    if target == repo or repo in target.parents:
+        parser.error("Use a new directory outside this repository")
+    sources = {}
+    for name in _PAPER_MODULES:
+        path = repo / name
+        if path.is_symlink() or path.resolve() != path or not path.is_file():
+            parser.error("Expected a regular paper module")
+        sources[name] = path.read_bytes()
+    target.mkdir(mode=0o700, exist_ok=False)
+    for name, content in sources.items():
+        (target / name).parent.mkdir(parents=True, exist_ok=True)
+        (target / name).write_bytes(content)
+    (target / "worker.py").write_text(_PAPER_WORKER, encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["paper-worker"]:
+    raise SystemExit(paper_worker(sys.argv[2:]))
+
+
 def paper_trial(argv):
     """Offline daily close input only. Do not enter the general venue runner."""
     import sqlite3

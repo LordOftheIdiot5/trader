@@ -415,12 +415,41 @@ def _trial_rows(records, switch):
         previous = day
 
 
+def _trial_seal(warm, days):
+    import hashlib
+    return hashlib.sha256(_compact([warm, days]).encode("utf-8")).hexdigest()
+
+
+def _trial_transition(warm, old, marks, cutoff, now, switch):
+    """Common replay path for local SQLite and the isolated cloud ledger."""
+    from datetime import date, timedelta
+    records = []
+    for day, prices in warm:
+        d = date.fromisoformat(day)
+        stamp = datetime.combine(d + timedelta(days=1), datetime.min.time(), timezone.utc)
+        records.append((d, stamp.isoformat(), json.loads(prices, object_pairs_hook=_unique_trial_fields)))
+    records.extend((date.fromisoformat(d), stamp, json.loads(p, object_pairs_hook=_unique_trial_fields)) for d,stamp,p,_ in old)
+    for d, stamp, prices in records:
+        if d in marks and any(prices.get(s) != v for s,v in marks[d].items()):
+            raise ValueError("Previously recorded price changed")
+    if old and (records[-1][0] > cutoff or datetime.fromisoformat(old[-1][1]) > now):
+        raise ValueError("Clock rollback")
+    repeat = bool(old and records[-1][0] == cutoff)
+    if not repeat:
+        records.append((cutoff, now.isoformat(), marks[cutoff]))
+    rows = list(_trial_rows(records, switch))
+    if any(_compact(row) != stored[3] for row, stored in zip(rows, old)):
+        raise ValueError("Prior paper decision failed replay")
+    entry = None
+    if not repeat:
+        entry = (str(cutoff), now.isoformat(), _compact(marks[cutoff]), _compact(rows[-1]))
+    return rows[-1], entry
+
+
 def advance_trial(root: Path, doc, now: datetime, *, initialize=False):
     """Trusted clock supplied by CLI. Exactly one receipt per completed UTC day."""
     import sqlite3
-    import hashlib
     from contextlib import closing
-    from datetime import date, timedelta
     from .risk import KillSwitch
 
     if now.tzinfo != timezone.utc:
@@ -448,30 +477,154 @@ def advance_trial(root: Path, doc, now: datetime, *, initialize=False):
         old = list(db.execute("SELECT day, saved, prices, receipt FROM days ORDER BY day"))
         if len(warm) != 29 or (not old and not initialize):
             raise ValueError("Incomplete trial")
-        def seal(rows):
-            return hashlib.sha256(_compact([warm, rows]).encode("utf-8")).hexdigest()
 
-        if not initialize and db.execute("SELECT digest FROM checkpoint").fetchall() != [(seal(old),)]:
+        if not initialize and db.execute("SELECT digest FROM checkpoint").fetchall() != [(_trial_seal(warm, old),)]:
             raise ValueError("Trial ledger incomplete or modified")
-        records = []
-        for day, prices in warm:
-            d = date.fromisoformat(day)
-            stamp = datetime.combine(d + timedelta(days=1), datetime.min.time(), timezone.utc)
-            records.append((d, stamp.isoformat(), json.loads(prices, object_pairs_hook=_unique_trial_fields)))
-        records.extend((date.fromisoformat(d), stamp, json.loads(p, object_pairs_hook=_unique_trial_fields)) for d,stamp,p,_ in old)
-        for d, stamp, prices in records:
-            if d in marks and any(prices.get(s) != v for s,v in marks[d].items()):
-                raise ValueError("Previously recorded price changed")
-        if old and (records[-1][0] > cutoff or datetime.fromisoformat(old[-1][1]) > now):
-            raise ValueError("Clock rollback")
-        repeat = bool(old and records[-1][0] == cutoff)
-        if not repeat:
-            records.append((cutoff, now.isoformat(), marks[cutoff]))
-        rows = list(_trial_rows(records, switch))
-        if any(_compact(row) != stored[3] for row, stored in zip(rows, old)):
-            raise ValueError("Prior paper decision failed replay")
-        if not repeat:
-            entry = (str(cutoff), now.isoformat(), _compact(marks[cutoff]), _compact(rows[-1]))
+        receipt, entry = _trial_transition(warm, old, marks, cutoff, now, switch)
+        if entry is not None:
             db.execute("INSERT INTO days VALUES(?,?,?,?)", entry)
-            db.execute("INSERT OR REPLACE INTO checkpoint VALUES(1,?)", (seal(old + [entry]),))
-        return rows[-1]
+            db.execute("INSERT OR REPLACE INTO checkpoint VALUES(1,?)", (_trial_seal(warm, old + [entry]),))
+        return receipt
+
+# Cloudflare paper trial. Only the offline packager can construct a seed.
+# A single compare-and-swap updates both the private record and its pause state.
+TRIAL_SCHEMA = """CREATE TABLE paper_trial (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    seed TEXT NOT NULL, ledger TEXT NOT NULL,
+    paused INTEGER NOT NULL CHECK (paused IN (0,1))
+)"""
+TRIAL_IMPORT = "INSERT INTO paper_trial(id,seed,ledger,paused) VALUES(1,?,?,1)"
+_TRIAL_READ = """SELECT json_array(seed,ledger) AS envelope
+    FROM paper_trial WHERE id=1 AND paused=0"""
+_TRIAL_WRITE = """UPDATE paper_trial SET ledger=?, paused=?
+    WHERE id=1 AND seed=? AND ledger=? AND paused=0"""
+_DAILY_URL = "https://crypto.nordl.dev/api/daily-prices"
+
+
+class _TrialPause:
+    """Replay losses without touching local files. Persist a stop with its receipt."""
+    engaged = False
+
+    def engage(self, reason):
+        self.engaged = True
+
+    def reason(self):
+        return "Paper loss stop"
+
+
+def _ledger_blob(warm, days):
+    value = _compact([_trial_seal(warm, days), warm, days])
+    # Cap work and storage. Stop for review instead of pruning any observations.
+    if len(value) > 750_000 or len(days) > 400:
+        raise ValueError("Paper ledger needs archival review")
+    return value
+
+
+def _open_ledger(seed, ledger):
+    if not isinstance(ledger, str) or len(ledger) > 750_000:
+        raise ValueError("Invalid paper ledger")
+    digest, warm, days = json.loads(ledger, object_pairs_hook=_unique_trial_fields)
+    if (not isinstance(warm, list) or len(warm) != 29
+            or not isinstance(days, list) or not days or len(days) > 400
+            or seed != _trial_seal(warm, days[:1]) or digest != _trial_seal(warm, days)
+            or ledger != _ledger_blob(warm, days)):
+        raise ValueError("Inconsistent ledger or original decision")
+    first = json.loads(days[0][3], object_pairs_hook=_unique_trial_fields)
+    if (first["fills"] or len(first["pending"]) != 1
+            or first["pending"][0][:2] != ["ETH/USD", "buy"]
+            or first["pending"][0][2] <= 0):
+        raise ValueError("Expected the original pending ETH decision")
+    return warm, days
+
+
+def export_paper_seed(path):
+    """Read-only export from TRADER6. No transfer, live binding or publication."""
+    import sqlite3
+    from contextlib import closing
+    from datetime import date
+
+    if path.is_symlink() or not path.is_file() or path.with_name("HALT").exists():
+        raise ValueError("Need an existing, unpaused local trial")
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        warm = list(db.execute("SELECT day, prices FROM warmup ORDER BY day"))
+        days = list(db.execute("SELECT day, saved, prices, receipt FROM days ORDER BY day"))
+        if db.execute("SELECT digest FROM checkpoint").fetchall() != [(_trial_seal(warm, days),)]:
+            raise ValueError("Local checkpoint mismatch")
+    seed = _trial_seal(warm, days[:1])
+    ledger = _ledger_blob(warm, days)
+    _open_ledger(seed, ledger)
+    cutoff = date.fromisoformat(days[-1][0])
+    receipt, _ = _trial_transition(warm, days, {}, cutoff,
+                                   datetime.fromisoformat(days[-1][1]), _TrialPause())
+    if receipt["halted"]:
+        raise ValueError("Halted ledger cannot be seeded")
+    return seed, ledger
+
+
+async def _load_cloud_trial(db):
+    envelope = await db.prepare(_TRIAL_READ).first("envelope")
+    if not isinstance(envelope, str):
+        raise ValueError("Paper ledger paused or missing")
+    seed, ledger = json.loads(envelope)
+    warm, days = _open_ledger(seed, ledger)
+    return seed, ledger, warm, days
+
+
+async def advance_cloud_trial(db, now, fetch):
+    """Only the fixed public daily snapshot is allowed. One commit per UTC day."""
+    if not _utc(now):
+        raise ValueError("Expected UTC clock")
+    seed, ledger, warm, days = await _load_cloud_trial(db)
+    response = await fetch(_DAILY_URL, redirect="error")
+    if response.status != 200 or getattr(response, "redirected", False):
+        raise ValueError("Daily snapshot unavailable")
+    text = await response.text()
+    if len(text) > 8_000_000:
+        raise ValueError("Daily snapshot too large")
+    doc = json.loads(text, object_pairs_hook=_unique_trial_fields)
+    marks, window = _daily_closes(doc, now.date())
+    receipt, entry = _trial_transition(warm, days, marks, window[-1], now, _TrialPause())
+    if entry is None:
+        if receipt["halted"]:
+            raise ValueError("Paper loss stop")
+        return "duplicate"
+    updated = _ledger_blob(warm, days + [entry])
+    write = db.prepare(_TRIAL_WRITE).bind(updated, int(receipt["halted"]), seed, ledger)
+    # A retry may observe the first invocation's completed write. Accept it only
+    # if that writer recorded identical marks and the same deterministic outcome.
+    result = await write.run()
+    if result.meta.changes == 1:
+        return "halted" if receipt["halted"] else "recorded"
+    other_seed, _, other_warm, other_days = await _load_cloud_trial(db)
+    if (seed != other_seed or warm != other_warm or days != other_days[:-1]
+            or entry[0] != other_days[-1][0] or entry[2] != other_days[-1][2]):
+        raise ValueError("Conflicting paper write")
+    saved = datetime.fromisoformat(other_days[-1][1])
+    winner, _ = _trial_transition(other_warm, other_days, marks, window[-1], saved, _TrialPause())
+    if winner["halted"]:
+        raise ValueError("Paper loss stop")
+    return "duplicate"
+
+
+async def scheduled_paper(env, now, fetch):
+    """No public handler. Each trial fails independently, without logging positions."""
+    failed = []
+    try:
+        if await advance_cloud_trial(env.TRIAL_DB, now, fetch) == "halted":
+            failed.append("crypto")
+    except Exception:
+        failed.append("crypto")
+    if getattr(env, "STOCK_ENABLED", None) == "1":
+        try:
+            from .strategies.crossover import advance_stock_trial
+            source = getattr(env, "STOCK_SOURCE", None)
+            stock_fetch = getattr(source, "fetch", None)
+            if stock_fetch is None:
+                raise ValueError("Stock service unavailable")
+            if await advance_stock_trial(env.STOCK_DB, now, stock_fetch) == "halted":
+                failed.append("stocks")
+        except Exception:
+            failed.append("stocks")
+    if failed:
+        raise RuntimeError("Paper trial needs review: " + ", ".join(failed)) from None

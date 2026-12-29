@@ -75,3 +75,116 @@ class YahooQuotes:
     # So this can be handed straight to PaperVenue as a price_source.
     def __call__(self, ticker: str) -> float:
         return self.last_price(ticker)
+
+
+def _research_time(value):
+    from datetime import datetime, timedelta
+
+    if not isinstance(value, str) or "T" not in value:
+        raise ValueError("Expected a UTC timestamp")
+    stamp = datetime.fromisoformat(value)
+    if stamp.utcoffset() != timedelta(0):
+        raise ValueError("Expected a UTC timestamp")
+    return stamp
+
+
+def _market_ratios(observations, expected, as_of):
+    """Use only paired Alchemy history columns, independent of the price feed.
+
+    Missing or invalid optional evidence suppresses the affected ratio. A zero
+    reported volume is meaningful, but a zero denominator is not.
+    """
+    import math
+    from datetime import timedelta
+
+    def number(n):
+        return type(n) in (int, float) and 0 <= n < 1e30
+
+    def ratio(numerator, denominator):
+        if numerator is None or not denominator:
+            return None
+        value = numerator / denominator
+        return value if math.isfinite(value) else None
+
+    seen = {}
+    for row in observations:
+        if not isinstance(row, dict):
+            raise ValueError("Expected a historical record")
+        key = (row.get("asset_id"), row.get("utc_day"))
+        if key not in expected:
+            continue
+        if key in seen:
+            raise ValueError("Duplicate historical record")
+        symbol, price, midnight = expected[key]
+        received = _research_time(row.get("received_at"))
+        if (row.get("symbol") != symbol or row.get("currency") != "USD"
+                or not number(row.get("price")) or row["price"] != price
+                or _research_time(row.get("observed_at")) != midnight
+                or not midnight <= received <= as_of):
+            raise ValueError("Ineligible historical record")
+        seen[key] = tuple(row.get(k) if number(row.get(k)) else None
+                          for k in ("volume", "market_cap"))
+
+    def measures(asset):
+        def record(offset):
+            key = (asset, (as_of.date() - timedelta(days=offset)).isoformat())
+            return seen.get(key, (None, None))
+
+        volume, cap = record(0)
+        history = [record(i)[0] for i in range(1, 21)]
+        mean = None if None in history else math.fsum(history) / 20
+        return ratio(volume, mean), ratio(volume * 100 if volume is not None else None, cap)
+
+    return measures
+
+
+def crypto_research(doc, *, as_of, observations=()):
+    """Offline diagnostics on the 30 complete UTC days known at as_of.
+
+    Use the Nordl snapshot and optionally same-day Alchemy history records
+    (utc_day is the midnight following the close). No orders or ledger access.
+    Volatility is the population deviation of 29 daily simple returns.
+    Drawdowns are positive losses from running highs. Breadth counts assets
+    whose ten-day mean exceeds the thirty-day mean.
+    """
+    import math
+    import statistics
+    from datetime import datetime, timedelta, timezone
+
+    from ..benchmark import _TRIAL, _daily_closes
+
+    if (not isinstance(as_of, datetime) or as_of.utcoffset() != timedelta(0)
+            or not isinstance(doc, dict) or type(doc.get("schemaVersion")) is not int
+            or doc["schemaVersion"] != 1 or doc.get("interval") != "1d"):
+        raise ValueError("Expected a dated daily snapshot and UTC cutoff")
+    generated = _research_time(doc.get("generatedAt"))
+    if generated > as_of or generated.date() != as_of.date():
+        raise ValueError("Snapshot unavailable at cutoff")
+    marks, window = _daily_closes(doc, as_of.date())
+    expected = {}
+    for asset, symbol in _TRIAL.items():
+        for day in window:
+            midnight = datetime.combine(day + timedelta(days=1), datetime.min.time(), timezone.utc)
+            expected[asset, midnight.date().isoformat()] = symbol, marks[day][symbol + "/USD"], midnight
+
+    ratios = _market_ratios(observations, expected, as_of)
+    assets = {}
+    breadth = 0
+    for asset, symbol in _TRIAL.items():
+        prices = [marks[day][symbol + "/USD"] for day in window]
+        fast, slow = math.fsum(prices[-10:]) / 10, math.fsum(prices) / 30
+        breadth += fast > slow
+        daily = [(b / a - 1) * 100 for a, b in zip(prices, prices[1:])]
+        if not all(map(math.isfinite, daily)):
+            raise ValueError("Unrepresentable daily return")
+        peak = worst = 0
+        for price in prices:
+            peak = max(peak, price)
+            current = (1 - price / peak) * 100
+            worst = max(worst, current)
+        relative, turnover = ratios(asset)
+        assets[symbol] = dict(trend_pct=(fast / slow - 1) * 100,
+                              volatility_pct=statistics.pstdev(daily),
+                              drawdown_pct=worst, current_drawdown_pct=current,
+                              relative_volume=relative, turnover_pct=turnover)
+    return dict(mode="research_only", through=window[-1].isoformat(), breadth=breadth, assets=assets)

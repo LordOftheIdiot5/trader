@@ -239,6 +239,176 @@ class TestOfflineHoldout:
         assert evaluate_holdout(replace(plan,max_drawdown_pct=25),rows)["samples"] == 4
 
 
+def _frozen_sample(n=4, start=None):
+    anchor = start or datetime(2025, 1, 1, tzinfo=timezone.utc)
+    dates = tuple(anchor+timedelta(days=i+1) for i in range(n))
+    plan = Holdout(("BTC/USD",), anchor, dates, 100000, 86400, 10, 0, 10, 50, 100)
+    steps, cash = [], plan.capital
+    for i, at in enumerate(dates):
+        price = (100, 105, 110, 108)[min(3, i)]
+        units = 20 if i < 2 else 0
+        if i == 0:
+            cash -= 2000 * 1.002
+        elif i == 2:
+            cash += 2200 * .998
+        steps.append(EvaluationStep(at, (Mark("BTC/USD", price, at, at),),
+                     at-timedelta(days=1), "rebalance" if i in (0, 2) else "hold",
+                     (units,), cash, cash+units*price, True))
+    return plan, {name: tuple(steps) for name in ("sma_10_30", "momentum_20", "breakout_20_10")}
+
+
+def test_offline_evaluation_reconciles_cash_costs_risk_and_concentration():
+    from trader.benchmark import evaluate_contenders
+    plan, runs = _frozen_sample()
+    report = evaluate_contenders(plan, runs, currency="USD", as_of=plan.dates[-1])
+    assert report == evaluate_contenders(plan, runs, currency="USD", as_of=plan.dates[-1])
+    assert report["insufficient_history"] and not report["promotion_allowed"]
+    assert set(report["strategies"]) == set(runs)
+    for result in report["strategies"].values():
+        for metric, multiplier in (("base", 1), ("stress", 2)):
+            row = result[metric]
+            expected = 100200 - 8.40*multiplier
+            assert row["strategy"]["value"] == pytest.approx(expected)
+            assert row["strategy"]["fees"] == pytest.approx(4.20*multiplier)
+            assert row["strategy"]["turnover_pct"] == pytest.approx(4.2)
+            assert row["strategy"]["max_drawdown_pct"] > 0
+            assert row["cash"]["value"] == 100000
+            passive = 98000 + 2000 * 1.08/(1+.002*multiplier)
+            assert row["small_basket"]["value"] == pytest.approx(passive)
+            assert row["excess_vs_small_basket_pct"] == pytest.approx((expected-passive)/1000)
+            stats = row["concentration"]
+            assert stats["round_trips"] == stats["winners"] == 1
+            assert stats["best_trade_share_of_winning_pnl_pct"] == 100
+            assert stats["without_best_trade_pct"] == pytest.approx(0)
+            assert stats["max_single_exposure_pct"] >= 2
+
+
+def test_open_position_is_marked_and_not_counted_as_winning_round_trip():
+    from trader.benchmark import evaluate_contenders
+    plan, runs = _frozen_sample(2)
+    stats = evaluate_contenders(plan, runs, currency="USD", as_of=plan.dates[-1])
+    row = stats["strategies"]["sma_10_30"]["base"]
+    assert row["strategy"]["value"] == 100096
+    assert row["concentration"]["round_trips"] == 0
+    assert row["concentration"]["without_best_trade_pct"] is None
+    assert row["concentration"]["best_trade_share_of_winning_pnl_pct"] is None
+
+
+@pytest.mark.parametrize("issue", [
+    "early", "zone", "overlap", "marks", "late", "missing", "name", "currency",
+    "fees", "gap", "units", "switch", "order_time", "training",
+])
+def test_competition_rejects_incomparable_evidence(issue):
+    from trader.benchmark import evaluate_contenders
+    p, runs = _frozen_sample()
+    as_of, currency = p.dates[-1], "USD"
+    name = "momentum_20"
+    r = runs[name]
+    if issue == "early":
+        as_of -= timedelta(seconds=1)
+    if issue == "zone":
+        as_of = as_of.replace(tzinfo=None)
+    if issue == "overlap":
+        p = replace(p, training_end=p.dates[0])
+    if issue == "marks":
+        runs[name] = (*r[:-1], replace(r[-1], marks=(replace(r[-1].marks[0], price=99),)))
+    if issue == "late":
+        runs[name] = (replace(r[0], marks=(replace(r[0].marks[0], available=as_of),)), *r[1:])
+    if issue == "missing":
+        runs[name] = r[:-1]
+    if issue == "name":
+        runs.pop(name)
+    if issue == "currency":
+        currency = "NOK"
+    if issue == "fees":
+        p = replace(p, fee_bps=0)
+    if issue == "gap":
+        p = replace(p, dates=p.dates[:-1]+(as_of+timedelta(days=1),), max_age_seconds=172800)
+        as_of = p.dates[-1]
+        runs = {k: (*v[:-1], replace(v[-1], at=as_of,
+                 marks=(Mark("BTC/USD", 108, as_of, as_of),))) for k,v in runs.items()}
+    if issue == "units":
+        runs[name] = (*r[:-1], replace(r[-1], units=(1,)))
+    if issue == "switch":
+        runs[name] = (*r[:-1], replace(r[-1], risk_ok=False))
+    if issue == "order_time":
+        runs[name] = (replace(r[0], decision_at=p.training_end+timedelta(seconds=2)), *r[1:])
+    if issue == "training":
+        p = replace(p, training_end=p.training_end-timedelta(seconds=1))
+    with pytest.raises(ValueError):
+        evaluate_contenders(p, runs, currency=currency, as_of=as_of)
+
+
+def test_joint_windows_are_ordered_disjoint_and_have_independent_starting_cash():
+    from trader.benchmark import evaluate_windows
+    p, runs = _frozen_sample(31)
+    q, other = _frozen_sample(start=p.dates[-1])
+    windows = ((p, runs), (q, other))
+    evidence = evaluate_windows(windows, currency="USD", as_of=q.dates[-1])
+    assert len(evidence) == 2 and not evidence[0]["insufficient_history"]
+    assert evidence[1]["insufficient_history"]
+    for bad in ((), (windows[0], windows[0]), windows[::-1]):
+        with pytest.raises(ValueError):
+            evaluate_windows(bad, currency="USD", as_of=q.dates[-1])
+
+
+def test_oslo_passive_uses_whole_shares_through_holiday_gap():
+    from trader.benchmark import evaluate_contenders
+    symbols = tuple("ref:XOSL:"+s for s in ("EQNR", "DNB", "TEL", "MOWI", "ORK"))
+    dates = tuple(datetime(2026, 12, i, 15, 30, tzinfo=timezone.utc) for i in (22, 23, 28))
+    plan = Holdout(symbols, dates[0], dates[1:], 100000, 7*86400, 10, 0, 10, 10, 100)
+    rows = tuple(EvaluationStep(at, tuple(Mark(s, price, at, at) for s in symbols),
+                      dates[i], "hold", (0,)*5, 100000, 100000, True)
+                 for i, (price, at) in enumerate(zip((130, 140), dates[1:])))
+    runs = {name: rows for name in ("sma_10_30", "momentum_20", "breakout_20_10")}
+    report = evaluate_contenders(plan, runs, currency="NOK", as_of=dates[-1])
+    case = report["strategies"]["sma_10_30"]["base"]
+    assert case["small_basket"]["value"] == pytest.approx(100000+5*15*(140-130*1.002))
+    assert case["strategy"]["value"] == 100000
+
+
+def test_first_utc_observation_cannot_skip_a_session():
+    from trader.benchmark import evaluate_contenders
+    p, runs = _frozen_sample()
+    for offset, allowed in [(timedelta(days=-1), False), (timedelta(microseconds=-1), False),
+                            (timedelta(0), True), (timedelta(hours=23), True)]:
+        start = p.training_end + offset
+        window = replace(p, training_end=start, max_age_seconds=3*86400)
+        supplied = {k: (replace(v[0], decision_at=start), *v[1:]) for k, v in runs.items()}
+        if allowed:
+            result = evaluate_contenders(window, supplied, currency="USD", as_of=p.dates[-1])
+            assert result["evidence"] == "supplied_ledgers"
+            assert result["unseen_verified"] is result["strategy_provenance_verified"] is False
+            assert "additive" in result["cost_model"]
+        else:
+            with pytest.raises(ValueError, match="missing_session"):
+                evaluate_contenders(window, supplied, currency="USD", as_of=p.dates[-1])
+
+
+@pytest.mark.parametrize("day,hour,minute,allowed", [
+    (22, 15, 30, False), (23, 15, 29, False), (23, 15, 30, True),
+    (24, 11, 0, True), (27, 23, 30, True), (28, 9, 0, True),
+])
+def test_initial_oslo_session_uses_local_hours_and_holidays(day, hour, minute, allowed):
+    from trader.benchmark import evaluate_contenders
+    cutoff = datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc)
+    dates = tuple(datetime(2026, 12, i, 15, tzinfo=timezone.utc) for i in (28, 29))
+    names = tuple("ref:XOSL:"+s for s in ("EQNR", "DNB", "TEL", "MOWI", "ORK"))
+    p = Holdout(names, cutoff, dates, 100000, 7*86400, 10, 0, 10, 10, 100)
+    rows = tuple(EvaluationStep(at, tuple(Mark(name, 130, at, at) for name in names),
+                               before, "hold", (0,)*5, 100000, 100000, True)
+                 for before, at in zip((cutoff, dates[0]), dates))
+    runs = {name: rows for name in ("sma_10_30", "momentum_20", "breakout_20_10")}
+    if not allowed:
+        with pytest.raises(ValueError, match="missing_session"):
+            evaluate_contenders(p, runs, currency="NOK", as_of=dates[-1])
+        return
+    report = evaluate_contenders(p, runs, currency="NOK", as_of=dates[-1])
+    for case in report["strategies"]["breakout_20_10"].values():
+        assert case["equal_weight"]["basis"] == "theoretical_fractional_units"
+        assert case["small_basket"]["basis"] == "whole_shares"
+
+
 def paper_preview(fixture, costs):
     """Rebuild the frozen page series from its published hypothetical inputs."""
     marks = fixture["marks"]
@@ -670,6 +840,102 @@ def test_cloud_seed_export_refuses_local_pause_or_corruption(tmp_path):
     (tmp_path / "HALT").touch()
     with pytest.raises(ValueError, match="unpaused"):
         export_paper_seed(path)
+
+
+@pytest.mark.parametrize("failure", [502, 503, 504, "timeout"])
+def test_private_retry_checks_same_day_and_persists_once(cloud_trial, monkeypatch, failure):
+    import asyncio
+    from types import SimpleNamespace
+    from trader import benchmark
+
+    doc, now = _snapshot(31)
+    retry = now + timedelta(seconds=2)
+    cloud_trial.unpause()
+    calls = []
+
+    async def clock():
+        return retry
+
+    async def source(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            if failure == "timeout":
+                raise TimeoutError("private observation")
+            return await _local_feed(doc, failure)(url, **kwargs)
+        return await _local_feed(doc)(url, **kwargs)
+
+    monkeypatch.setattr(benchmark, "_retry_time", clock)
+    env = SimpleNamespace(TRIAL_DB=cloud_trial)
+    asyncio.run(benchmark.scheduled_paper(env, now, source))
+    assert len(calls) == 2
+    assert cloud_trial.receipt()["savedUTC"] == retry.isoformat()
+    assert len(cloud_trial.receipt()["fills"]) == 1
+    before = cloud_trial.state()
+    asyncio.run(benchmark.scheduled_paper(env, retry, source))
+    assert cloud_trial.state() == before
+
+
+@pytest.mark.parametrize("case, attempts", [
+    ("exhausted", 2), ("date", 1), ("backwards", 1), ("paused", 1),
+    ("redirect", 1), ("rate", 1), ("delay", 1), ("denied", 1),
+    ("malformed", 1), ("stale", 1), ("error", 1), ("missing", 0),
+])
+def test_private_retry_limits_and_redaction(cloud_trial, monkeypatch, case, attempts):
+    import asyncio
+    from types import SimpleNamespace
+    from trader import benchmark
+
+    doc, now = _snapshot(32 if case == "missing" else 31)
+    cloud_trial.unpause()
+    before = cloud_trial.state()
+    calls = []
+
+    async def clock():
+        if case == "paused":
+            cloud_trial.db.execute("UPDATE paper_trial SET paused=1")
+        return now + timedelta(seconds={"date": 86400, "backwards": -1}.get(case, 2))
+
+    async def source(url, **kwargs):
+        calls.append(url)
+        if case == "error":
+            raise RuntimeError("sensitive")
+        if case == "stale":
+            return await _local_feed(_snapshot(30)[0])(url, **kwargs)
+        if case == "malformed":
+            return await _local_feed("sensitive")(url, **kwargs)
+        status = {"rate": 429, "denied": 403}.get(case, 503)
+        response = await _local_feed(doc, status, case == "redirect")(url, **kwargs)
+        if case == "delay":
+            response.headers = {"Retry-After": "120"}
+        return response
+
+    monkeypatch.setattr(benchmark, "_retry_time", clock)
+    with pytest.raises(RuntimeError, match="crypto") as refused:
+        asyncio.run(benchmark.scheduled_paper(SimpleNamespace(TRIAL_DB=cloud_trial), now, source))
+    assert "sensitive" not in str(refused.value)
+    if case == "missing":
+        assert "2026-01-31" in str(refused.value)
+    assert len(calls) == attempts
+    assert cloud_trial.state()[:2] == before[:2]
+
+
+def test_scheduler_does_not_retry_uncertain_writes(cloud_trial):
+    import asyncio
+    from types import SimpleNamespace
+    from trader import benchmark
+
+    doc, now = _snapshot(31)
+    cloud_trial.unpause()
+    cloud_trial.lose_response = True
+    calls = []
+
+    async def source(url, **opts):
+        calls.append(url)
+        return await _local_feed(doc)(url, **opts)
+
+    with pytest.raises(RuntimeError, match="crypto"):
+        asyncio.run(benchmark.scheduled_paper(SimpleNamespace(TRIAL_DB=cloud_trial), now, source))
+    assert len(calls) == 1 and len(cloud_trial.receipt()["fills"]) == 1
 
 
 def test_stock_hook_is_independent_and_only_uses_service(cloud_trial, monkeypatch):

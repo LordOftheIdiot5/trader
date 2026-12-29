@@ -22,6 +22,75 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 
+def _paper_value(value):
+    """Compare finite decimal marks exactly at the 5% boundary."""
+    from fractions import Fraction
+    from sys import float_info
+
+    if type(value) not in (float, int) or not -float_info.max <= value <= float_info.max:
+        raise ValueError("Invalid paper equity")
+    return Fraction(str(value))
+
+
+@dataclass(frozen=True)
+class PaperDrawdown:
+    """Offline paper guard. Mark total equity, including unrealized P&L.
+
+    Start only for a new trial. Persist the returned checkpoint alongside the
+    decision and use restore on restart. The adapter must not execute pending
+    instructions or create new ones after a halt. No effect on live venues.
+    """
+
+    peak: float
+    equity: float
+    halted: bool
+    session: date | None
+
+    def __post_init__(self):
+        high, mark = _paper_value(self.peak), _paper_value(self.equity)
+        if high <= 0 or mark > high or type(self.halted) is not bool:
+            raise ValueError("Invalid paper checkpoint")
+        if self.session is None:
+            if mark != high:
+                raise ValueError("Invalid paper starting equity")
+        elif type(self.session) is not date:
+            raise ValueError("Expected a paper session date")
+        if self.halted != (mark * 100 <= high * 95):
+            raise ValueError("Inconsistent paper halt")
+
+    @classmethod
+    def start(cls, equity):
+        return cls(equity, equity, False, None)
+
+    def checkpoint(self):
+        return {"version": 1, "peak": self.peak, "equity": self.equity,
+                "halted": self.halted,
+                "session": self.session.isoformat() if self.session else None}
+
+    @classmethod
+    def restore(cls, saved):
+        if (type(saved) is not dict or set(saved) != {"version", "peak", "equity", "halted", "session"}
+                or type(saved["version"]) is not int or saved["version"] != 1):
+            raise ValueError("Invalid paper checkpoint")
+        day = saved["session"]
+        if day is not None:
+            if type(day) is not str or date.fromisoformat(day).isoformat() != day:
+                raise ValueError("Invalid paper session")
+            day = date.fromisoformat(day)
+        return cls(saved["peak"], saved["equity"], saved["halted"], day)
+
+    def mark(self, session, equity, pending=()):
+        """Return the next checkpoint and eligible paper instructions."""
+        mark = _paper_value(equity)
+        if type(session) is not date or (self.session and session <= self.session):
+            raise ValueError("Expected a new paper session")
+        if self.halted:
+            return self, ()
+        peak = max(self.peak, equity)
+        stopped = mark * 100 <= _paper_value(peak) * 95
+        return PaperDrawdown(peak, equity, stopped, session), () if stopped else tuple(pending)
+
+
 class RiskRejection(Exception):
     """Raised when an order must not be sent. Carries a human-readable why."""
 

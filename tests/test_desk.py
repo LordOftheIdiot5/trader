@@ -632,3 +632,125 @@ def test_issuer_research_missing_never_suppresses_exits_or_invents_returns():
     assert [row["research"] for row in rows] == ["insufficient_evidence", "keep_exit", "hold"]
     case[0]["signals"] = {}
     assert not _compare_case(case)["comparison"]
+
+
+def _audit_fixture(mutate=None, seen="2026-08-25T11:30:00Z"):
+    import hashlib
+    import json
+    from trader.desk.research import IssuerReceipt
+
+    def digest(obj):
+        return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    control, directory, feed, doc = _research_case()
+    docs = {"news-store/2026-08.json": doc, "news-universe/2026-08.json": {"items": []}}
+    if mutate:
+        mutate(control, directory, feed, docs)
+    raw = {key: json.dumps(value).encode() for key, value in docs.items()}
+    for rel, content in raw.items():
+        feed["inputs"][rel] = dict(status="available", sha256=hashlib.sha256(content).hexdigest())
+    receipt = IssuerReceipt(digest(control), seen, digest([seen, directory, feed]))
+    return (control, directory, feed, raw), receipt
+
+
+def _audit_first(args, receipt):
+    from trader.desk.research import audit_issuer_snapshot
+    result = audit_issuer_snapshot(*args, receipt=receipt)
+    assert result["mode"] == "research_only"
+    return result["comparison"][0]
+
+
+def test_issuer_audit_preserves_frozen_control_and_checks_source_bytes():
+    import copy
+    args, pin = _audit_fixture()
+    before = copy.deepcopy(args)
+    assert _audit_first(args, pin) == dict(listingId="ref:XOSL:EQNR", priceOnly="buy",
+                                          coverage="matched", events=1, research="include")
+    assert args == before
+    args[3]["news-store/2026-08.json"] += b" "
+    assert _audit_first(args, pin)["events"] is None
+    args[0]["signals"]["ref:XOSL:EQNR"] = "sell"
+    with pytest.raises(ValueError):
+        _audit_first(args, pin)
+
+
+def test_issuer_audit_zero_requires_all_sources_even_across_months():
+    def change(control, directory, feed, docs):
+        control["decisionAt"] = "2026-09-02T12:00:00Z"
+        feed.update(items=[], eligible=0, fromDate="2026-08-27", throughDate="2026-09-02")
+        for prefix in ("news-store", "news-universe"):
+            docs[prefix + "/2026-09.json"] = dict(items=[])
+
+    args, pin = _audit_fixture(change, seen="2026-09-02T11:30:00Z")
+    assert _audit_first(args, pin)["coverage"] == "no_match"
+    assert _audit_first(args, pin)["events"] == 0
+    del args[3]["news-universe/2026-08.json"]
+    assert _audit_first(args, pin)["coverage"] == "unavailable"
+    assert _audit_first(args, pin)["events"] is None
+
+
+@pytest.mark.parametrize("change", [
+    lambda c, d, f, r: d.update(generation=5),
+    lambda c, d, f, r: d.update(private=True),
+    lambda c, d, f, r: d["companies"][0].update(approved=False),
+    lambda c, d, f, r: d["companies"].append(d["companies"][0]),
+    lambda c, d, f, r: f.update(truncated=True),
+    lambda c, d, f, r: f.update(eligible=True),
+    lambda c, d, f, r: f.update(items=[], eligible=0),
+    lambda c, d, f, r: f.update(items=f["items"] * 2, eligible=2),
+    lambda c, d, f, r: f["items"][0].update(id="a"*32),
+    lambda c, d, f, r: f["items"][0].update(row=False),
+    lambda c, d, f, r: f["items"][0].update(companyId="ref:XOSL:DNB"),
+    lambda c, d, f, r: f["items"][0].update(private=True),
+    lambda c, d, f, r: f["items"][0].update(published="2026-08-25T11:10:00Z"),
+    lambda c, d, f, r: r["news-store/2026-08.json"]["items"][0].update(ticker="ref:XOSL:DNB"),
+    lambda c, d, f, r: r["news-store/2026-08.json"]["items"][0].update(requiresReview=True),
+    lambda c, d, f, r: r["news-store/2026-08.json"]["items"][0].update(url="https://other.example"),
+    lambda c, d, f, r: r["news-universe/2026-08.json"].update(truncated=True),
+])
+def test_issuer_audit_rejects_bad_evidence_even_with_matching_pins(change):
+    row = _audit_first(*_audit_fixture(change))
+    assert row["coverage"] == "unavailable" and row["events"] is None
+    assert row["research"] == "insufficient_evidence"
+
+
+@pytest.mark.parametrize("seen", ["2026-08-26T11:30:00Z", "2026-08-25T10:59:00Z",
+                                  "2026-08-25T13:00:00Z", "2026-08-25T11:00:00"])
+def test_issuer_audit_rejects_bad_capture_but_preserves_exits(seen):
+    def change(c, d, f, r):
+        c["signals"]["ref:XOSL:EQNR"] = "sell"
+    row = _audit_first(*_audit_fixture(change, seen))
+    assert row["events"] is None and row["research"] == "keep_exit"
+
+
+def test_issuer_audit_requires_independent_capture_and_snapshot():
+    from dataclasses import replace
+    args, pin = _audit_fixture()
+    assert _audit_first(args, replace(pin, captured_at="2026-08-25T11:31:00Z"))["events"] is None
+    args[1]["generation"] = args[2]["generation"] = 6
+    assert _audit_first(args, pin)["events"] is None
+    with pytest.raises(ValueError):
+        _audit_first(args, None)
+
+@pytest.mark.parametrize("changes", [{"signals": {}}, {"mode": "live"}, {"currency": "USD"},
+                                     {"halted": True}, {"signals": {"EQNR": "buy"}}])
+def test_issuer_audit_requires_an_eligible_stock_decision(changes):
+    with pytest.raises(ValueError):
+        _audit_first(*_audit_fixture(lambda c, d, f, r: c.update(changes)))
+
+
+def test_issuer_audit_compares_each_listing_and_skips_unrelated_private_company_news():
+    def change(c, d, f, r):
+        key = "ref:XOSL:DNB"
+        c["signals"][key] = "hold"
+        d["companies"].extend([dict(id=key, listingIds=[key], kind="listed"),
+                               dict(id="unlisted:1x", listingIds=[], kind="unlisted")])
+        f["items"].append(dict(id="a"*32, companyId="unlisted:1x", file="unlisted-news-reviewed-n41.json",
+                               kind="issuer_disclosure", row=0))
+        f["eligible"] = 2
+
+    from trader.desk.research import audit_issuer_snapshot
+    args, pin = _audit_fixture(change)
+    rows = audit_issuer_snapshot(*args, receipt=pin)["comparison"]
+    assert [(row["coverage"], row["research"]) for row in rows] == [("no_match", "hold"),
+                                                                     ("matched", "include")]

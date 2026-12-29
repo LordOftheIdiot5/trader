@@ -27,6 +27,15 @@ substitute for one.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import date, timedelta
+import hashlib
+import json
+import re
+
+from ..strategies.crossover import _OSLO, _utc
+from ..strategy import _issuer_counts, _research_fields, _research_public
+
 # The modern variant carries dynamic filtering and needs Opus 4.6+ / Sonnet
 # 4.6+. Everything older, Haiku 4.5 included, takes the basic one. Sending the
 # wrong variant is a hard error rather than a downgrade.
@@ -115,3 +124,153 @@ def gather(client, model: str, symbols) -> str:
         if getattr(block, "type", None) == "text" and getattr(block, "text", "").strip()
     ]
     return "\n\n".join(parts).strip()
+
+
+# Offline audit only. This code never calls the research seat or an order adapter.
+@dataclass(frozen=True)
+class IssuerReceipt:
+    """Independent archive pins. Never create these from the candidate evidence.
+
+    The control pin covers the original paper decision. The snapshot pin covers
+    [first full capture time, directory, feed], including the source digests.
+    Both use compact, sorted JSON. Trust in the archive is a caller requirement.
+    """
+    decision_sha256: str
+    captured_at: str
+    snapshot_sha256: str
+
+
+def _pin(value):
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _check(ok):
+    if not ok:
+        raise ValueError("Incomplete issuer evidence")
+
+
+def _public(record):
+    return _research_public(record) and record.get("truncated", False) is False
+
+
+def _listed_sources(feed, sources, start, seen):
+    months = {start.isoformat()[:7], seen.date().isoformat()[:7]}
+    for month in months:
+        for prefix in ("news-store", "news-universe"):
+            rel = f"{prefix}/{month}.json"
+            meta, raw = feed["inputs"][rel], sources[rel]
+            _check(meta["status"] == "available" and type(raw) is bytes
+                   and _public({k: v for k, v in meta.items() if k != "status"})
+                   and hashlib.sha256(raw).hexdigest() == meta["sha256"])
+            if meta.get("sourceDate") is not None:
+                _check(date.fromisoformat(meta["sourceDate"]) <= seen.date())
+            doc = json.loads(raw, object_pairs_hook=_research_fields)
+            _check(_public(doc) and type(doc["items"]) is list)
+            yield rel, doc["items"]
+
+
+def _snapshot_counts(directory, feed, sources, receipt, cutoff, signals):
+    seen = _utc(receipt.captured_at)
+    start = cutoff.date() - timedelta(days=6)
+    _check(seen <= cutoff and seen.date() == cutoff.date()
+           and _pin([receipt.captured_at, directory, feed]) == receipt.snapshot_sha256)
+    _check(_public(directory) and _public(feed)
+           and type(directory["companies"]) is list
+           and type(feed["schema"]) is int and feed["schema"] == 1
+           and type(feed["generation"]) is int and feed["generation"] > 0
+           and type(directory["generation"]) is int
+           and feed["generation"] == directory["generation"]
+           and re.fullmatch("[0-9a-f]{64}", feed["payloadHash"])
+           and feed["payloadHash"] == directory["payloadHash"]
+           and feed["fromDate"] == start.isoformat()
+           and feed["throughDate"] == seen.date().isoformat()
+           and feed["truncated"] is False and type(feed["items"]) is list
+           and type(feed["eligible"]) is int and feed["eligible"] == len(feed["items"]))
+
+    # Ambiguity must fail even for an empty feed, where the legacy matcher
+    # returns the same empty dictionary on failure and on a legitimate zero.
+    companies, listings = set(), {}
+    for company in directory["companies"]:
+        key, ids = company["id"], company["listingIds"]
+        _check(type(key) is str and key.strip() and key not in companies
+               and type(ids) is list and company["kind"] in ("listed", "unlisted")
+               and bool(ids) == (company["kind"] == "listed")
+               and (not ids or (key in ids and not key.startswith("unlisted:"))))
+        companies.add(key)
+        for listing in ids:
+            _check(type(listing) is str and listing.strip() and listing not in listings)
+            listings[listing] = key if _public(company) else None
+    _check(all(listings.get(k) == k for k in signals))
+
+    docs = dict(_listed_sources(feed, sources, start, seen))
+    ids, locations, expected = set(), set(), {}
+    for item in feed["items"]:
+        uid = item["id"]
+        _check(_public(item) and re.fullmatch("[0-9a-f]{32}", uid) and uid not in ids)
+        ids.add(uid)
+        _check(item["kind"] in ("issuer_disclosure", "named_mention"))
+        if item["kind"] != "issuer_disclosure":
+            continue
+        rel, index = item["file"], item["row"]
+        if (rel == "unlisted-news-reviewed-n41.json" and item["companyId"] in companies
+                and item["companyId"].startswith("unlisted:")):
+            continue
+        _check(type(index) is int and 0 <= index < len(docs[rel])
+               and (rel, index) not in locations)
+        locations.add((rel, index))
+        row = docs[rel][index]
+        ticker = row["ticker"]
+        _check(_public(row) and listings.get(ticker) == item["companyId"]
+               and item["companyId"] in companies
+               and isinstance(row["url"], str) and not any(ord(c) <= 32 for c in row["url"])
+               and row["type"] == "disclosure" and row["identityTier"] == "issuer_verified"
+               and _utc(item["published"]) == _utc(row["published"]) <= seen
+               and start <= _utc(row["published"]).date()
+               and rel.endswith(row["published"][:7] + ".json"))
+        if ticker in signals:
+            expected[ticker] = expected.get(ticker, 0) + 1
+
+    # Require the original canonical URL and row verification too. A rejected
+    # match or an omitted target disclosure must never turn into a clean zero.
+    counts = _issuer_counts(directory, feed, sources, receipt.captured_at, cutoff, signals)
+    _check(counts == expected)
+    for rel, rows in docs.items():
+        for index, row in enumerate(rows):
+            if (row.get("ticker") in signals and row.get("type") == "disclosure"
+                    and row.get("identityTier") == "issuer_verified"):
+                if _utc(row["published"]).date() >= start:
+                    _check((rel, index) in locations)
+    return counts
+
+
+def audit_issuer_snapshot(control, directory, feed, sources, *, receipt):
+    """Compare frozen paper signals with verified disclosures in a seven-day feed.
+
+    no_match refers only to this verified snapshot. Unavailable evidence is
+    never counted as zero. An untrusted decision cannot be compared at all.
+    """
+    if (type(receipt) is not IssuerReceipt or type(control) is not dict
+            or control.get("mode") != "paper" or control.get("currency", "NOK") != "NOK"
+            or control.get("halted", False) is not False or _pin(control) != receipt.decision_sha256):
+        raise ValueError("Expected frozen paper control")
+    signals = control.get("signals")
+    if (type(signals) is not dict or not signals
+            or any(k not in _OSLO or v not in ("buy", "hold", "sell") for k, v in signals.items())):
+        raise ValueError("Expected Oslo paper signals")
+    if not isinstance(control.get("decisionAt"), str):
+        raise ValueError("Missing decision time")
+    cutoff = _utc(control["decisionAt"])
+    try:
+        counts = _snapshot_counts(directory, feed, sources, receipt, cutoff, signals)
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        counts = None
+    comparison = []
+    for listing, signal in sorted(signals.items()):
+        events = None if counts is None else counts.get(listing, 0)
+        coverage = "unavailable" if events is None else "matched" if events else "no_match"
+        action = {"sell": "keep_exit", "hold": "hold",
+                  "buy": "include" if events else "insufficient_evidence"}[signal]
+        comparison.append(dict(listingId=listing, priceOnly=signal, events=events,
+                               coverage=coverage, research=action))
+    return dict(mode="research_only", decisionAt=cutoff.isoformat(), comparison=comparison)

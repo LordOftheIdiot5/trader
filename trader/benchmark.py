@@ -300,6 +300,184 @@ def evaluate_holdout(plan: Holdout, steps: tuple[EvaluationStep, ...]) -> dict:
                 excess_vs_basket_pct=(equity - held) / capital * 100)
 
 
+# Separate offline evaluation. A matching ledger proves accounting consistency,
+# not that the operator kept the holdout unseen. Freeze rules before the run.
+_FROZEN_RULES = ("sma_10_30", "momentum_20", "breakout_20_10")
+
+
+def _session_check(plan, steps, currency):
+    """Match normalized UTC closes or reviewed Oslo sessions to the frozen run."""
+    from datetime import timedelta
+    from .strategies.crossover import _CLOSED, _OSLO, _oslo_time
+
+    crypto = {s+"/USD" for s in _TRIAL.values()}
+    if not ((currency == "USD" and set(plan.symbols) <= crypto)
+            or (currency == "NOK" and set(plan.symbols) == set(_OSLO))):
+        raise ValueError("invalid_universe")
+    # Pin the first observation to the cutoff rather than trusting the first
+    # row of an external run. Without a prior last-trade receipt, an intraday
+    # Oslo cutoff cannot establish that the rest of that session was empty.
+    expected = plan.training_end.date() + timedelta(days=1)
+    if currency == "NOK":
+        local = _oslo_time(plan.training_end)
+        if not "2026-12-01" <= str(local.date()) <= "2027-01-31":
+            raise ValueError("unverified_session")
+        expected = local.date() + timedelta(days=int((local.hour, local.minute) >= (16, 30)))
+    for row in steps:
+        day = None
+        for mark in row.marks:
+            at = mark.observed
+            if currency == "USD":
+                if any((at.hour, at.minute, at.second, at.microsecond)):
+                    raise ValueError("unfinished_close")
+            else:
+                at = _oslo_time(at)
+                if (not "2026-12-01" <= str(at.date()) <= "2027-01-31"
+                        or at.weekday() >= 5 or str(at.date()) in _CLOSED
+                        or not (9, 0, 0, 0) <= (at.hour, at.minute, at.second,
+                                                at.microsecond) <= (16, 30, 0, 0)):
+                    raise ValueError("unverified_session")
+            if day and at.date() != day:
+                raise ValueError("mixed_sessions")
+            day = at.date()
+        while currency == "NOK" and (expected.weekday() >= 5 or str(expected) in _CLOSED):
+            expected += timedelta(days=1)
+        if day != expected:
+            raise ValueError("missing_session")
+        expected = day + timedelta(days=1)
+
+
+def _small_basket(plan, steps, currency, rate):
+    """Once-only 2% allocation per name, including entry costs, balance in cash."""
+    budget = plan.capital*.02
+    quantities = [budget/(mark.price*(1+rate)) for mark in steps[0].marks]
+    if currency == "NOK":
+        quantities = [int(q) for q in quantities]
+    entry = sum(q*m.price for q, m in zip(quantities, steps[0].marks))
+    cash = plan.capital - entry*(1+rate)
+    peak, drawdown = plan.capital, 0.
+    for step in steps:
+        value = cash + sum(q*m.price for q, m in zip(quantities, step.marks))
+        if not _finite(value) or value <= 0:
+            raise ValueError("invalid_passive")
+        peak = max(peak, value)
+        drawdown = max(drawdown, 100 * ((peak-value)/peak))
+    return dict(value=value, return_pct=(value/plan.capital-1)*100, costs=entry*rate,
+                turnover_pct=100*(entry/plan.capital), max_drawdown_pct=drawdown)
+
+
+def _concentration(plan, steps, currency, rate):
+    """Count completed round trips after execution costs, leaving open marks unrealised."""
+    held = {}
+    profits = []
+    single = 0.
+    for step in steps:
+        for quantity, mark in zip(step.units, step.marks):
+            key = mark.symbol
+            if currency == "NOK" and quantity != int(quantity):
+                raise ValueError("fractional_share")
+            single = max(single, quantity*mark.price/step.equity)
+            if key in held:
+                count, cost = held[key]
+                if not quantity:
+                    profits.append(count*mark.price*(1-rate)-cost)
+                    del held[key]
+                elif quantity != count:
+                    raise ValueError("unexpected_resize")
+            elif quantity:
+                held[key] = quantity, quantity*mark.price*(1+rate)
+    wins = [value for value in profits if value > 0]
+    best = max(wins) if wins else None
+    # Simple attribution. Do not re-size subsequent trades or imply a re-run.
+    return dict(round_trips=len(profits), winners=len(wins),
+                best_trade_share_of_winning_pnl_pct=100*(best/sum(wins)) if best else None,
+                without_best_trade_pct=((steps[-1].equity-best)/plan.capital-1)*100 if best else None,
+                max_single_exposure_pct=100*single)
+
+
+def _compare_case(plan, rows, currency, stress):
+    from dataclasses import replace
+
+    if stress:
+        # Keep sealed positions fixed. Only variable execution friction doubles.
+        plan = replace(plan, fee_bps=2*plan.fee_bps, spread_bps=2*plan.spread_bps,
+                       slippage_bps=2*plan.slippage_bps)
+    rate = (plan.fee_bps + plan.spread_bps/2 + plan.slippage_bps)/10000
+    if stress:
+        extra, previous, trial = 0., (0,)*len(plan.symbols), []
+        for row in rows:
+            extra += sum(abs(q-old)*m.price for q, old, m in
+                         zip(row.units, previous, row.marks))*(rate/2)
+            trial.append(replace(row, cash=row.cash-extra, equity=row.equity-extra))
+            previous = row.units
+        rows = tuple(trial)
+    report = evaluate_holdout(plan, rows)
+    passive = _small_basket(plan, rows, currency, rate)
+    report["equal_weight"]["basis"] = "theoretical_fractional_units"
+    passive["basis"] = "whole_shares" if currency == "NOK" else "fractional_units"
+    report["small_basket"] = passive
+    report["excess_vs_small_basket_pct"] = report["strategy"]["return_pct"] - passive["return_pct"]
+    report["concentration"] = _concentration(plan, rows, currency, rate)
+    return report
+
+
+def evaluate_contenders(plan, ledgers, *, currency, as_of):
+    """Score one complete, externally frozen offline comparison. Never select a rule.
+
+    All contenders use exactly the same prices, availability, costs and decision
+    clocks. A risk-limit violation or a failed stress replay invalidates the run.
+    Cash and passive controls incur no active strategy overhead. The full
+    reference uses theoretical fractional units, including for stocks.
+    This checks supplied ledgers. It cannot prove who generated them,
+    that they follow the named rules, or that the data were unseen.
+    """
+    if (not isinstance(plan, Holdout) or not _utc(as_of)
+            or not isinstance(plan.dates, tuple) or not 2 <= len(plan.dates) <= 5000
+            or not _utc(plan.dates[-1]) or plan.dates[-1] > as_of
+            or not isinstance(ledgers, dict) or set(ledgers) != set(_FROZEN_RULES)):
+        raise ValueError("incomplete_comparison")
+    results = {}
+    reference = ledgers[_FROZEN_RULES[0]]
+    for name in _FROZEN_RULES:
+        rows = ledgers[name]
+        # Reconcile submitted equity, limits, costs and mark chronology first.
+        evaluate_holdout(plan, rows)
+        if not results:
+            _session_check(plan, rows, currency)
+        previous = plan.training_end
+        for step, control in zip(rows, reference):
+            if step.decision_at != previous or step.marks != control.marks:
+                raise ValueError("mismatched_sample")
+            previous = step.at
+        results[name] = dict(base=_compare_case(plan, rows, currency, False),
+                             stress=_compare_case(plan, rows, currency, True))
+    return dict(currency=currency, mode="offline", promotion_allowed=False,
+                evidence="supplied_ledgers", unseen_verified=False,
+                strategy_provenance_verified=False,
+                cost_model="simplified additive fee + half spread + slippage on mid notional",
+                insufficient_history=(len(plan.dates) < MEANINGFUL_DAYS or
+                                      results[_FROZEN_RULES[0]]["base"]["short_sample"]),
+                strategies=results)
+
+
+def evaluate_windows(windows, *, currency, as_of):
+    """Ordered independent windows, each starting flat. Never compound across resets."""
+    if not isinstance(windows, tuple) or not windows:
+        raise ValueError("missing_windows")
+    reports = []
+    first = previous = None
+    for plan, ledgers in windows:
+        report = evaluate_contenders(plan, ledgers, currency=currency, as_of=as_of)
+        terms = (plan.symbols, plan.capital, plan.fee_bps, plan.spread_bps, plan.slippage_bps,
+                 plan.max_age_seconds, plan.operating_cost_per_step,
+                 plan.max_drawdown_pct, plan.max_turnover_pct)
+        if previous and (plan.training_end < previous or terms != first):
+            raise ValueError("overlap_or_changed_terms")
+        first, previous = terms, plan.dates[-1]
+        reports.append(report)
+    return tuple(reports)
+
+
 # A private, append-only paper experiment. This path has no venue factory,
 # credential loading, network client, publication hook or live-mode argument.
 _TRIAL = {"bitcoin": "BTC", "ethereum": "ETH", "solana": "SOL", "xrp": "XRP"}
@@ -571,17 +749,73 @@ async def _load_cloud_trial(db):
     return seed, ledger, warm, days
 
 
+class PaperGap(ValueError):
+    """The next eligible decision window has already passed."""
+
+    def __init__(self, missed):
+        self.missed = missed
+        super().__init__("Missed session " + missed.isoformat())
+
+
+class TemporaryPaperSource(ValueError):
+    """Only a read failed. There has been no attempt to write the ledger."""
+
+
+async def read_paper_feed(fetch, url, limit, *, stock=False):
+    import asyncio
+
+    async def read():
+        response = await fetch(url, redirect="error")
+        if getattr(response, "redirected", False):
+            raise ValueError("Redirect refused")
+        # The private stock adapter uses 503 for policy and receipt refusals.
+        temporary = (408, 502, 504) if stock else (408, 502, 503, 504)
+        headers = getattr(response, "headers", None)
+        if response.status in temporary and (headers is None or headers.get("Retry-After") is None):
+            raise TemporaryPaperSource("Feed unavailable")
+        if response.status != 200:
+            raise ValueError("Feed unavailable")
+        body = await response.text()
+        if not isinstance(body, str) or len(body) > limit:
+            raise ValueError("Invalid feed size")
+        return body
+
+    try:
+        return await asyncio.wait_for(read(), timeout=15)
+    except TimeoutError:
+        raise TemporaryPaperSource("Read timed out") from None
+
+
+async def _retry_time():
+    import asyncio
+
+    await asyncio.sleep(2)
+    return datetime.now(timezone.utc)
+
+
+async def _market_attempt(advance, db, now, fetch, session_day):
+    try:
+        return await advance(db, now, fetch)
+    except TemporaryPaperSource:
+        again = await _retry_time()
+        if (not _utc(again) or again < now or again.date() != now.date()
+                or session_day(again) != session_day(now)):
+            raise
+        # Reload the ledger to honor intervening pauses and completed writes.
+        return await advance(db, again, fetch)
+
+
 async def advance_cloud_trial(db, now, fetch):
     """Only the fixed public daily snapshot is allowed. One commit per UTC day."""
     if not _utc(now):
         raise ValueError("Expected UTC clock")
     seed, ledger, warm, days = await _load_cloud_trial(db)
-    response = await fetch(_DAILY_URL, redirect="error")
-    if response.status != 200 or getattr(response, "redirected", False):
-        raise ValueError("Daily snapshot unavailable")
-    text = await response.text()
-    if len(text) > 8_000_000:
-        raise ValueError("Daily snapshot too large")
+    from datetime import date, timedelta
+
+    next_day = date.fromisoformat(days[-1][0]) + timedelta(days=1)
+    if next_day < now.date() - timedelta(days=1):
+        raise PaperGap(next_day)
+    text = await read_paper_feed(fetch, _DAILY_URL, 8_000_000)
     doc = json.loads(text, object_pairs_hook=_unique_trial_fields)
     marks, window = _daily_closes(doc, now.date())
     receipt, entry = _trial_transition(warm, days, marks, window[-1], now, _TrialPause())
@@ -611,19 +845,25 @@ async def scheduled_paper(env, now, fetch):
     """No public handler. Each trial fails independently, without logging positions."""
     failed = []
     try:
-        if await advance_cloud_trial(env.TRIAL_DB, now, fetch) == "halted":
+        result = await _market_attempt(advance_cloud_trial, env.TRIAL_DB, now, fetch, datetime.date)
+        if result == "halted":
             failed.append("crypto")
+    except PaperGap as gap:
+        failed.append("crypto missed " + gap.missed.isoformat())
     except Exception:
         failed.append("crypto")
     if getattr(env, "STOCK_ENABLED", None) == "1":
         try:
-            from .strategies.crossover import advance_stock_trial
+            from .strategies.crossover import advance_stock_trial, _oslo_day
             source = getattr(env, "STOCK_SOURCE", None)
             stock_fetch = getattr(source, "fetch", None)
             if stock_fetch is None:
                 raise ValueError("Stock service unavailable")
-            if await advance_stock_trial(env.STOCK_DB, now, stock_fetch) == "halted":
+            result = await _market_attempt(advance_stock_trial, env.STOCK_DB, now, stock_fetch, _oslo_day)
+            if result == "halted":
                 failed.append("stocks")
+        except PaperGap as gap:
+            failed.append("stocks missed " + gap.missed.isoformat())
         except Exception:
             failed.append("stocks")
     if failed:

@@ -102,3 +102,127 @@ class TestParsing:
         payload = {"chart": {"result": [{"meta": {"regularMarketPrice": 0}}]}}
         with pytest.raises(ValueError, match="no usable price"):
             self._parse(monkeypatch, payload)
+
+
+# Offline Alchemy/Nordl fixtures. No YahooQuotes instance or network needed.
+def _research_inputs():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime(2026, 12, 29, 11, 2, tzinfo=timezone.utc)
+    doc = dict(schemaVersion=1, provider="Alchemy Prices API", currency="USD", interval="1d",
+               generatedAt=now.isoformat(), assets={})
+    extra = []
+    for key, sym, prices in [
+        ("bitcoin", "BTC", [100] * 20 + [110] * 10),
+        ("ethereum", "ETH", [100] * 20 + [80] * 9 + [90]),
+        ("solana", "SOL", [100] * 30),
+        ("xrp", "XRP", list(range(1, 31))),
+        ("bnb", "BNB", list(range(1, 31))),
+    ]:
+        rows = []
+        for i, price in enumerate(prices):
+            end = now.date() - timedelta(days=29-i)
+            rows.append(dict(day=str(end - timedelta(days=1)), close=price, asOf=f"{end}T00:00:00Z"))
+            extra.append(dict(asset_id=key, symbol=sym, currency="USD", price=price,
+                              utc_day=str(end), observed_at=f"{end}T00:00:00.000Z",
+                              received_at=f"{end}T01:12:03.038Z",
+                              volume=200 if i == 29 else 100, market_cap=10000))
+        doc["assets"][key] = dict(symbol=sym, latest=rows[-1], days=rows)
+    return doc, now, extra
+
+
+def test_crypto_research_uses_completed_sessions_only(monkeypatch):
+    from copy import deepcopy
+    from trader.adapters.quotes import crypto_research
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: pytest.fail("network"))
+    doc, now, extra = _research_inputs()
+    original = deepcopy((doc, extra))
+    result = crypto_research(doc, as_of=now, observations=reversed(extra))
+    assert (doc, extra) == original
+    assert result["mode"] == "research_only"
+    assert result["through"] == "2026-12-28"
+    assert result["breadth"] == 2
+    assets = result["assets"]
+    assert set(assets) == {"BTC", "ETH", "SOL", "XRP"}
+    assert assets["BTC"]["trend_pct"] == pytest.approx(100 * (110 / (3100/30) - 1))
+    assert assets["BTC"]["volatility_pct"] == pytest.approx(10 * (28 ** .5) / 29)
+    assert assets["ETH"]["drawdown_pct"] == pytest.approx(20)
+    assert assets["ETH"]["current_drawdown_pct"] == pytest.approx(10)
+    assert assets["SOL"]["volatility_pct"] == assets["SOL"]["trend_pct"] == 0
+    assert assets["XRP"]["drawdown_pct"] == 0
+    for asset in assets.values():
+        assert asset["relative_volume"] == 2
+        assert asset["turnover_pct"] == 2
+
+
+def test_market_ratios_require_comparable_denominators():
+    from trader.adapters.quotes import crypto_research
+
+    doc, now, extra = _research_inputs()
+    def btc():
+        return crypto_research(doc, as_of=now, observations=extra)["assets"]["BTC"]
+
+    baseline = crypto_research(doc, as_of=now)["assets"]["BTC"]
+    assert baseline["relative_volume"] is baseline["turnover_pct"] is None
+    extra[8]["volume"] = 500   # just outside the previous 20
+    assert btc()["relative_volume"] == 2
+    extra[29]["volume"] = 0
+    assert btc()["relative_volume"] == btc()["turnover_pct"] == 0
+    extra[9]["volume"] = None
+    extra[29]["market_cap"] = 0
+    assert btc() == baseline
+    for row in extra[:29]:
+        row["volume"] = 0
+    extra[29]["volume"] = 200
+    extra[29]["market_cap"] = float("nan")
+    assert btc() == baseline
+
+
+@pytest.mark.parametrize("bad", [
+    {"received_at": "2026-12-29T11:02:01Z"}, {"received_at": "2026-12-28T23:59:59Z"},
+    {"observed_at": "2026-12-29T12:00:00Z"}, {"symbol": "ETH"}, {"price": 999},
+    {"currency": "EUR"}, {"received_at": "2026-12-29T01:30:00"},
+])
+def test_crypto_research_rejects_unpaired_evidence(bad):
+    from trader.adapters.quotes import crypto_research
+
+    doc, now, extra = _research_inputs()
+    extra[29].update(bad)
+    with pytest.raises(ValueError):
+        crypto_research(doc, as_of=now, observations=extra)
+
+
+@pytest.mark.parametrize("bad", [
+    {"generatedAt": "2026-12-29T11:02:01Z"}, {"generatedAt": "2026-12-28T21:00:00Z"},
+    {"currency": "EUR"}, {"provider": "Elsewhere"}, {"interval": "1h"}, {"schemaVersion": True},
+])
+def test_crypto_research_requires_as_of_snapshot(bad):
+    from trader.adapters.quotes import crypto_research
+
+    doc, now, _ = _research_inputs()
+    doc.update(bad)
+    with pytest.raises(ValueError):
+        crypto_research(doc, as_of=now)
+
+
+@pytest.mark.parametrize("problem", ["gap", "duplicate", "future", "nan", "paired_duplicate", "naive"])
+def test_crypto_research_rejects_invalid_windows(problem):
+    from trader.adapters.quotes import crypto_research
+
+    doc, now, extra = _research_inputs()
+    rows = doc["assets"]["solana"]["days"]
+    if problem == "gap":
+        del rows[5]
+    elif problem == "duplicate":
+        rows.insert(5, rows[5])
+    elif problem == "future":
+        rows[-1].update(day="2026-12-29", asOf="2026-12-30T00:00:00Z")
+    elif problem == "nan":
+        rows[-1]["close"] = float("nan")
+    elif problem == "paired_duplicate":
+        extra.append(extra[29])
+    else:
+        now = now.replace(tzinfo=None)
+    with pytest.raises(ValueError):
+        crypto_research(doc, as_of=now, observations=extra)

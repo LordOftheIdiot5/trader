@@ -1244,6 +1244,16 @@ assert.ok(response.headers.get("content-security-policy").includes("sha256-"+dig
 for(const key of ["Buy SOL","Buy BTC","12 / 30","100,128.00","+0.128%","<svg","<circle","Full basket"])
   assert.ok(html.includes(key),key);
 assert.ok(!html.includes(email) && !html.includes("<script"));
+for(const label of ["+0.112 pp","-0.072 pp","Session history","18 more eligible sessions",
+                    "Pending orders have not filled","Estimated slippage"])
+  assert.ok(html.includes(label),label);
+data.crypto={...row,status:"halted",pending:[],signals:[]};
+assert.ok((await (await request(ctx)).text()).includes("Risk stop engaged"));
+data.crypto=row;
+const ready=data.stocks.readiness;
+data.stocks.readiness=[ready[0],...ready.slice(0,4)];
+assert.ok((await (await request(ctx)).text()).includes("Report failed verification"));
+data.stocks.readiness=ready;
 row.research={status:"active",session:row.session,timelyDays:16,
  trends:{through:row.session,assets:Object.fromEntries(["BTC","ETH","SOL","XRP"].map(k=>
  [k,{trend_pct:-0.7,relative_volume:0.81,turnover_pct:3.85}]))},comparison:{status:"insufficient",sessions:1}};

@@ -265,12 +265,22 @@ function body(b,c) {
   const universe=symbols[c].map(symbol).join(" · ");
   const intro=`${badge}<p class="note">${rule}</p><p>${universe}</p>`;
   if (!["warming","active","halted"].includes(b.status))
-    return intro+'<p class="empty">No verified result to display. Performance is unknown.</p>';
+    return intro+'<div class="brief warning">'+({
+      inactive:"Waiting for a verified private data connection.",
+      waiting:"The first eligible session has yet to be recorded.",
+      stale:"Waiting for a fresh session. Previous balances are hidden.",
+      paused:"The simulation is paused. Review the ledger before resuming.",
+      incomplete:"A required session is missing. The gap must be verified."
+    }[b.status]??"No verified result to display.")+' Performance is unknown.</div>';
   const stamp=new Date(b.observedAt).toISOString().slice(0,16).replace("T"," ");
   const updated=`<p class="note">Session ${day(b.session)} · Recorded ${stamp} UTC</p>`;
   if(b.status==="warming") {
     check(c==="NOK" && b.readiness.length===5);
-    return intro+updated+"<h3>Eligible history</h3>"+table(["Listing","Sessions"],
+    check(new Set(b.readiness.map(r=>symbol(r.symbol))).size===5 &&
+          b.readiness.every(r=>Number.isInteger(r.sessions)&&r.sessions>=0&&r.sessions<=30));
+    const shortest=Math.min(...b.readiness.map(r=>r.sessions));
+    return intro+updated+'<div class="brief">Shortest verified history · '+shortest+
+      ' / 30 sessions<p class="note">At least '+(30-shortest)+' more eligible sessions needed.</p></div>'+"<h3>Eligible history</h3>"+table(["Listing","Sessions"],
       b.readiness.map(r=>[symbol(r.symbol),amount(r.sessions)+" / 30"]))+
       '<p class="note">All five listings need 30 consecutive sessions before orders can start.</p>';
   }
@@ -284,11 +294,29 @@ function body(b,c) {
   const signals=b.signals.map(s=>[symbol(s.symbol),s.action==="hold"?"No new order":side(s.action),
     qty(b.holdings.find(h=>h.symbol===s.symbol)?.quantity??0)]);
   if (b.status==="halted") for(const h of b.holdings) signals.push([symbol(h.symbol),"Stopped",qty(h.quantity)]);
+  const stop=b.status==="halted";
+  check(!stop || b.pending.length===0);
+  const next=stop?"Risk stop engaged. New decisions are blocked until review.":
+    b.pending.length?"Waiting for the next eligible price. Pending orders have not filled.":
+    b.fills.length?"No orders pending. Positions are checked at the next eligible session.":
+    "No simulated fills yet. Waiting for an entry signal.";
+  const last=b.history.at(-1);
+  const gap=value=>value==null?"Waiting":pct((b.equity-amount(value))/b.start*100).replace("%"," pp");
+  const compare=c==="USD"?metric("vs 2% per asset",gap(last.smallBasket)):"";
+  const prefix=c==="NOK"?"vs Oslo basket":"vs full basket";
+  const preview=b.pending.map(o=>side(o.side)+" "+symbol(o.symbol)).join(" · ");
   return `${badge}${updated}
+    <div class="brief${stop?" warning":""}">${preview||next}${preview?'<p class="note">'+next+'</p>':""}</div>
     <div class="value">${cash(b.equity)} <small>${c}</small></div>
     <strong>${pct((b.equity/b.start-1)*100)} net</strong> · ${b.sessions} decision${b.sessions===1?"":"s"}
+    <dl class="focus">${metric("Net gain / loss",(b.equity<b.start?"−":"+")+cash(Math.abs(b.equity-b.start)))}
+    ${compare}${metric(prefix,gap(last.basket))}</dl>
+    <p class="note">Differences in percentage points (pp) use the same starting cash.${c==="NOK"?" The Oslo basket buys whole shares and retains unused cash.":""}</p>
     ${chart(b.history,b.start)}
+    <details><summary>Session history · newest first</summary>${table(["Session","Equity","Net return"],
+      [...b.history].reverse().map(r=>[day(r.day),cash(r.equity),pct((r.equity/b.start-1)*100)]))}</details>
     <dl>${metric("Cash",cash(b.cash))}${metric("Maximum drawdown",amount(b.drawdownPct).toFixed(3)+"%")}
+    ${metric("Estimated slippage",cash(Math.max(0,amount(b.costs)-amount(b.fees))))}
     ${metric("Fees",cash(b.fees))}${metric("Total costs incl. slippage",cash(b.costs))}</dl>
     <h3>Pending · ${b.pending.length}</h3>${tickets(b.pending,false)}
     <h3>Simulated fills · ${b.fills.length}</h3>${tickets(b.fills,true)}
@@ -374,6 +402,16 @@ table{width:100%;border-collapse:collapse;font-size:14px}
 td,th,dl div{border-bottom:1px solid var(--line);padding:10px 0}
 td,th{text-align:right}td:first-child,th:first-child{text-align:left}
 td+td,th+th{padding-left:6px}
+.brief{margin:16px 0;padding:14px 16px;border-radius:10px;background:var(--bg);border-left:3px solid var(--mint)}
+.brief.warning{border-color:var(--gold)}
+.brief p{margin:4px 0 0}
+.focus{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(145px,100%),1fr));gap:12px;margin:16px 0}
+.focus div{display:block;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.focus dt{font-size:13px}
+.focus dd{font-size:18px}
+details{margin:16px 0}
+summary{cursor:pointer;color:var(--blue);padding:10px 0}
+summary:focus-visible{outline:2px solid var(--mint)}
 .empty{border-top:1px solid var(--line);padding-top:24px;color:var(--gold)}
 @media(max-width:880px){.grid{grid-template-columns:1fr}}
 @media(max-width:460px){body{font-size:14px}table{font-size:12px}header b{width:100%}nav{gap:12px}

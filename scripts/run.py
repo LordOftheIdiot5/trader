@@ -69,6 +69,242 @@ if __name__ == "__main__" and sys.argv[1:2] == ["paper-worker"]:
     raise SystemExit(paper_worker(sys.argv[2:]))
 
 
+# Separate builds. The Access-facing module has no DB, market or runner binding.
+# The projection module has no route or public URL, only a private service binding.
+_REPORT_SERVICE = """from datetime import datetime, timezone
+import json
+from workers import WorkerEntrypoint, Response
+from trader.state import owner_report
+
+
+class Default(WorkerEntrypoint):
+    async def fetch(self, request):
+        if request.method != "GET" or request.url != "https://report.internal/books":
+            return Response("Unavailable", status=404)
+        try:
+            books = await owner_report(self.env, datetime.now(timezone.utc))
+            return Response(json.dumps(books, allow_nan=False), headers={
+                "Cache-Control": "private, no-store", "Content-Type": "application/json"})
+        except Exception:
+            return Response("Unavailable", status=503)
+"""
+
+_OWNER_UI = r"""
+const statusNames = new Map(Object.entries({
+  inactive:"Awaiting activation", waiting:"Awaiting first session", unavailable:"Report unavailable",
+  invalid:"Verification failed", incomplete:"Incomplete history", stale:"Data overdue",
+  warming:"Building history", active:"Tracking", paused:"Paused", halted:"Risk stop"
+}));
+const symbols = {
+  USD:["BTC/USD","ETH/USD","SOL/USD","XRP/USD"], NOK:["EQNR","DNB","MOWI","TEL","ORK"]
+};
+function check(ok) { if (!ok) throw Error("Invalid report"); }
+function amount(n) { check(Number.isFinite(n) && n>=0); return n; }
+function cash(n) {
+  return amount(n).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+}
+function pct(n) { return (n>0?"+":"")+n.toFixed(3)+"%"; }
+function day(s) {
+  check(typeof s==="string" && /^\d{4}-\d\d-\d\d$/.test(s) &&
+    new Date(s).toISOString().slice(0,10)===s);
+  return s;
+}
+function metric(label,value) {return `<div><dt>${label}</dt><dd>${value}</dd></div>`;}
+function chart(rows,start) {
+  if (rows.length<2) return '<p class="note">The curve starts with two recorded decisions.</p>';
+  const series=[["equity","Strategy"],["smallBasket","2% per asset"],["basket","Full basket"]]
+    .filter(([key])=>rows.some(p=>p[key]!=null));
+  const all=series.flatMap(([key])=>rows.map(p=>p[key]).filter(v=>v!=null).map(amount));
+  const lo=Math.min(start,...all), hi=Math.max(start,...all), span=hi-lo||1;
+  const y=n=>hi===lo?64:116-104*(n-lo)/span;
+  let lines="", legend="";
+  for(const [key,label] of series) {
+    const path=rows.map((p,i)=>p[key]==null?"":`${i&&rows[i-1][key]!=null?"L":"M"}${(i*600/(rows.length-1)).toFixed(2)} ${y(p[key]).toFixed(2)}`).join(" ");
+    lines+=`<path class="${key}" vector-effect="non-scaling-stroke" d="${path}"/>`;
+    const first=rows.findIndex(p=>p[key]!=null);
+    if (first===rows.length-1)
+      lines+=`<circle class="${key}" cx="598" cy="${y(rows[first][key])}" r="3" fill="currentColor"/>`;
+    legend+=`<span class="${key}">${label} ${pct((amount(rows.at(-1)[key])/start-1)*100)}</span>`;
+  }
+  return `<div class="legend">${legend}</div><svg viewBox="0 0 600 128" preserveAspectRatio="none"
+    role="img" aria-label="Portfolio value relative to starting cash. Returns shown above.">
+    <path class="baseline" d="M0 ${y(start)}H600"/>${lines}</svg>
+    <div class="range"><span>${day(rows[0].day)}</span><span>Cash 0%</span><span>${day(rows.at(-1).day)}</span></div>`;
+}
+function table(head,rows,empty) {
+  if (!rows.length) return `<p class="note">${empty}</p>`;
+  return `<table><thead><tr>${head.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>
+    "<tr>"+row.map(v=>`<td>${v}</td>`).join("")+"</tr>").join("")}</tbody></table>`;
+}
+function body(b,c) {
+  check(b?.currency===c && statusNames.has(b.status));
+  const badge=`<span class="badge">${statusNames.get(b.status)}</span>`;
+  const symbol=s=>{check(symbols[c].includes(s)); return s.split("/")[0]};
+  const qty=q=>amount(q).toLocaleString("en-US",{maximumFractionDigits:8});
+  const side=s=>{check(s==="buy"||s==="sell");return s==="buy"?"Buy":"Sell"};
+  const rule=c==="USD"?"Completed daily USD closes · 10/30-day trend":"Oslo last trades · 10/30-session trend";
+  const universe=symbols[c].map(symbol).join(" · ");
+  const intro=`${badge}<p class="note">${rule}</p><p>${universe}</p>`;
+  if (!["warming","active","halted"].includes(b.status))
+    return intro+'<p class="empty">No verified result to display. Performance is unknown.</p>';
+  const stamp=new Date(b.observedAt).toISOString().slice(0,16).replace("T"," ");
+  const updated=`<p class="note">Session ${day(b.session)} · Recorded ${stamp} UTC</p>`;
+  if(b.status==="warming") {
+    check(c==="NOK" && b.readiness.length===5);
+    return intro+updated+"<h3>Eligible history</h3>"+table(["Listing","Sessions"],
+      b.readiness.map(r=>[symbol(r.symbol),amount(r.sessions)+" / 30"]))+
+      '<p class="note">All five listings need 30 consecutive sessions before orders can start.</p>';
+  }
+  check(b.start===100000 && b.sessions===b.history.length && b.sessions>0 &&
+    b.history.at(-1).day===b.session && b.history.at(-1).equity===b.equity);
+  const tickets=(orders,filled)=>table(
+    filled?["Filled","Order","Units","Fee"]:["Signal","Order","Units"],
+    [...orders].reverse().map(o=>[day(o.day),side(o.side)+" "+symbol(o.symbol),qty(o.quantity),
+      ...(filled?[cash(o.fee)]:[])]),filled?"No simulated fills yet.":"No pending orders.");
+  check([b.pending,b.fills,b.signals,b.holdings,b.history].every(Array.isArray));
+  const signals=b.signals.map(s=>[symbol(s.symbol),s.action==="hold"?"No new order":side(s.action),
+    qty(b.holdings.find(h=>h.symbol===s.symbol)?.quantity??0)]);
+  if (b.status==="halted") for(const h of b.holdings) signals.push([symbol(h.symbol),"Stopped",qty(h.quantity)]);
+  return `${badge}${updated}
+    <div class="value">${cash(b.equity)} <small>${c}</small></div>
+    <strong>${pct((b.equity/b.start-1)*100)} net</strong> · ${b.sessions} decision${b.sessions===1?"":"s"}
+    ${chart(b.history,b.start)}
+    <dl>${metric("Cash",cash(b.cash))}${metric("Maximum drawdown",amount(b.drawdownPct).toFixed(3)+"%")}
+    ${metric("Fees",cash(b.fees))}${metric("Total costs incl. slippage",cash(b.costs))}</dl>
+    <h3>Pending · ${b.pending.length}</h3>${tickets(b.pending,false)}
+    <h3>Simulated fills · ${b.fills.length}</h3>${tickets(b.fills,true)}
+    <h3>Signals and positions</h3>${table(["Asset","Decision","Held"],signals,"Signals stopped.")}
+    <p class="note">${rule}. New entries target 2% of cash. Orders wait for a later eligible price.</p>`;
+}
+function book(name,b,c) {
+  let content;
+  try {content=body(b,c)} catch {content='<p class="empty">Report failed verification.</p>'}
+  return `<article id="${c}"><h2>${name} <small>${c}</small></h2>${content}</article>`;
+}
+function page(data) {
+  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Private paper desk · Nordl Trader</title><style>${css}</style>
+  <header><b>NORDL <small>TRADER</small></b><a href="https://trader.nordl.dev/">Public lab</a>
+  <a href="/cdn-cgi/access/logout">Sign out</a></header><main>
+  <small>OWNER ONLY · SIMULATION</small><h1>Paper portfolios</h1>
+  <nav><a href="#USD">Crypto</a><a href="#NOK">Oslo stocks</a><a href="/">Refresh</a></nav>
+  <div class="grid">${book("Crypto",data.crypto,"USD")}${book("Oslo stocks",data.stocks,"NOK")}</div>
+  <p class="note">Independent portfolios · No currency conversion or real orders. Short trials cannot establish an advantage. Basket returns begin at the first eligible market observation after the initial decision.</p>
+  </main></html>`;
+}
+export default {
+  async fetch(request,env,ctx) {
+    const reply=(text,status=200)=>new Response(text,{status,headers:{
+      "content-type":"text/html; charset=utf-8","cache-control":"private, no-store",
+      "x-robots-tag":"noindex, nofollow, noarchive","referrer-policy":"no-referrer",
+      "content-security-policy":`default-src 'none'; style-src 'sha256-${styleHash}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+      "x-content-type-options":"nosniff","x-frame-options":"DENY"
+    }});
+    if(request.method!=="GET"||request.url!=="https://paper.nordl.dev/") return reply("Unavailable",404);
+    try {
+      if(typeof env.OWNER_AUD!=="string"||typeof env.OWNER_EMAIL!=="string"||!env.OWNER_AUD.trim()||!env.OWNER_EMAIL.trim()||ctx.access?.aud!==env.OWNER_AUD)
+        return reply("Access required",403);
+      const user=await ctx.access.getIdentity();
+      if(user?.email!==env.OWNER_EMAIL) return reply("Access required",403);
+    } catch { return reply("Access required",403) }
+    try {
+      const report=await env.REPORT.fetch("https://report.internal/books",{redirect:"error"});
+      if(report.status!==200||report.redirected) throw Error();
+      return reply(page(await report.json()));
+    } catch {return reply("Private report unavailable",503)}
+  }
+};
+"""
+
+_OWNER_CSS = """
+:root{color-scheme:dark;--bg:#080f1a;--fg:#edf5ff;--panel:#0f1b2b;--muted:#a4b6ca;
+--mint:#5de8c7;--line:#293d52;--blue:#8ab5ff;--gold:#ffc675}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#edf3f8;--fg:#132237;
+--panel:white;--muted:#475c73;--mint:#00715d;--line:#d0dce7;--blue:#3859bc;--gold:#855100}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header,main{width:min(1360px,94%);margin:auto}
+header,nav,.range,.legend,dl div{display:flex;gap:.8rem;align-items:center;flex-wrap:wrap}
+header{padding:12px 0;margin-bottom:28px;border-bottom:1px solid var(--line)}
+b{margin-right:auto;font-size:20px;letter-spacing:-.6px}
+a{font-size:14px;color:var(--fg);font-weight:600;text-decoration:none;padding:12px 0}
+a:hover,a:focus-visible{color:var(--mint);text-decoration:underline}
+small,.badge{color:var(--mint);letter-spacing:.1em;font:600 12px ui-monospace,monospace}
+h1,h2,h3{line-height:1.15;letter-spacing:-.04em;margin:5px 0}
+h1{font-size:clamp(34px,4vw,56px)}
+h2{font-size:26px;margin-bottom:14px}
+h3{font-size:18px;margin:28px 0 10px}
+nav{margin:12px 0 16px;gap:1.4rem}
+nav a:last-child{margin-left:auto;color:var(--mint)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:18px}
+article{border-radius:18px;background:var(--panel);border:1px solid var(--line);
+padding:clamp(14px,2.3vw,32px);min-width:0;overflow-wrap:anywhere;scroll-margin:12px}
+.badge{display:inline-block;border-radius:5px;padding:6px 9px;letter-spacing:.03em;background:color-mix(in srgb,var(--mint) 10%,transparent)}
+.value{font-size:clamp(30px,3.7vw,52px);font-weight:650;letter-spacing:-.045em}
+.note,.range,dt,th{color:var(--muted);font-weight:400}
+.note,.legend,.range{font-size:13px}
+.legend{margin:18px 0 8px}
+.equity,strong{color:var(--mint)}.basket{color:var(--gold)}.smallBasket{color:var(--blue)}
+svg{display:block;width:100%;height:172px;background:var(--bg);border-radius:8px}
+path{stroke:currentColor;stroke-width:2;fill:none}
+.baseline{color:var(--line);stroke-width:1}.basket{stroke-dasharray:5 4}.smallBasket{stroke-dasharray:2 3}
+.range,dl div{justify-content:space-between}
+.range{margin-top:4px;font-size:12px}
+dd{margin:0;font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th,dl div{border-bottom:1px solid var(--line);padding:10px 0}
+td,th{text-align:right}td:first-child,th:first-child{text-align:left}
+td+td,th+th{padding-left:6px}
+.empty{border-top:1px solid var(--line);padding-top:24px;color:var(--gold)}
+@media(max-width:880px){.grid{grid-template-columns:1fr}}
+@media(max-width:460px){body{font-size:14px}table{font-size:12px}header b{width:100%}nav{gap:12px}
+.range{font-size:11px}svg{height:130px}td:first-child{width:5.3em}}
+"""
+
+
+def owner_workers(argv):
+    """Build separate service-only and Access-facing sources outside the repo."""
+    parser = argparse.ArgumentParser(prog="run.py owner-workers", allow_abbrev=False)
+    parser.add_argument("destination", type=Path)
+    root = parser.parse_args(argv).destination.resolve()
+    repo = Path(__file__).resolve().parent.parent
+    if root == repo or repo in root.parents:
+        parser.error("Owner builds require an external directory")
+    sources = {}
+    for name in (*_PAPER_MODULES, "trader/state.py"):
+        path = repo / name
+        if path.is_symlink() or path.resolve() != path or not path.is_file():
+            parser.error("Expected regular paper modules")
+        sources[name] = path.read_bytes()
+    import ast
+    reports = [item for item in ast.parse(sources["trader/state.py"]).body
+               if getattr(item, "name", None) == "owner_report"]
+    if (len(reports) != 1 or not isinstance(reports[0], ast.AsyncFunctionDef)
+            or [arg.arg for arg in reports[0].args.args] != ["env", "now"]
+            or reports[0].args.posonlyargs or reports[0].args.kwonlyargs):
+        parser.error("Integrate the reviewed private projection first")
+    root.mkdir(mode=0o700, exist_ok=False)
+    for name, content in sources.items():
+        dest = root / "internal" / name
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        dest.write_bytes(content)
+    (root / "internal/worker.py").write_bytes(_REPORT_SERVICE.encode())
+    (root / "owner").mkdir()
+    (root / "owner/worker.mjs").write_bytes(_owner_source().encode())
+    return 0
+
+
+def _owner_source():
+    import base64
+    import hashlib
+    digest = base64.b64encode(hashlib.sha256(_OWNER_CSS.encode()).digest()).decode()
+    return f"const css={json.dumps(_OWNER_CSS)},styleHash={json.dumps(digest)};\n"+_OWNER_UI
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["owner-workers"]:
+    raise SystemExit(owner_workers(sys.argv[2:]))
+
+
 def paper_trial(argv):
     """Offline daily close input only. Do not enter the general venue runner."""
     import sqlite3

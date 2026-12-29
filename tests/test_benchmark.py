@@ -1264,3 +1264,13 @@ assert.ok(empty.includes("Data overdue") && empty.includes("Awaiting activation"
 assert.equal((await request(ctx,{...env,REPORT:null})).status,503);
 """,encoding="utf-8")
     subprocess.run(["node", str(check)], check=True, timeout=20)
+
+
+def test_offline_volume_module_has_no_external_clients():
+    from pathlib import Path
+    from scripts.run import _research_modules
+    root = Path(__file__).resolve().parents[1]
+    path = "trader/adapters/quotes.py"
+    code = dict(_research_modules(root))[path]
+    assert (b"def volume_confirmations(" in code) == (b"def volume_confirmations(" in (root/path).read_bytes())
+    assert b"import ccxt" not in code and b"import alpaca" not in code

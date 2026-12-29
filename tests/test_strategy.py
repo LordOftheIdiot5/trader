@@ -732,3 +732,50 @@ def test_research_never_substitutes_later_data_for_an_earlier_gap(tmp_path):
     assert empty["status"] == "active" and empty["dataStatus"] == "unavailable"
     assert empty["trends"]["assets"]["ETH"]["relative_volume"] is None
     assert not empty["comparison"]["rules"]
+
+
+@pytest.mark.parametrize("mode", ["allowed", "blocked", "missing", "partial"])
+def test_volume_shadow_does_not_change_controls(tmp_path, monkeypatch, mode):
+    from datetime import timedelta
+    from copy import deepcopy
+    from trader.adapters import quotes
+    from trader.strategy import private_research_pass
+
+    case = _committed_crypto_research(tmp_path)
+    before = deepcopy(case)
+    reference = private_research_pass(**case)["crypto"]["comparison"]["rules"]
+
+    def evidence(ledger, rows, now):
+        marks = {}
+        # The final close cannot be used to confirm the preceding decision.
+        for i in (4, 3, 2):
+            date = str(now.date() - timedelta(days=i))
+            marks[date] = {s+"/USD": mode == "allowed" for s in ("BTC","ETH","SOL","XRP")}
+        if mode == "partial":
+            marks[date]["SOL/USD"] = None
+        if mode == "missing":
+            del marks[date]
+        return marks
+
+    monkeypatch.setattr(quotes, "volume_confirmations", evidence, raising=False)
+    result = private_research_pass(**case)["crypto"]["comparison"]
+    assert case == before and result["rules"] == reference
+    experiment = result["volume_shadow"]
+    if mode in ("missing", "partial"):
+        assert experiment == {"status": "unavailable"}
+    elif mode == "allowed":
+        assert experiment == dict(status="ready", **reference["sma_10_30"])
+    else:
+        assert experiment["net_pct"] == experiment["turnover_pct"] == 0
+        assert experiment["passive_pct"] == reference["sma_10_30"]["passive_pct"]
+
+
+def test_weak_volume_never_blocks_a_trend_exit():
+    from trader.strategy import _simulate_rules
+    plan, warm, marks = _contest([100]*29 + [110, 80, 75])
+    flags = {str(batch[0].observed.date()-timedelta(days=1)): {"BTC/USD": allowed}
+             for batch, allowed in [(warm[-1], True), (marks[0], False)]}
+    buy, sell = _simulate_rules(plan, warm, marks, currency="USD",
+                                confirmations=flags)["sma_10_30"]
+    assert buy.units[0] > 0 and sell.units == (0,)
+    assert buy.at == sell.decision_at < sell.at

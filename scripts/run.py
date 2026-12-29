@@ -94,6 +94,8 @@ def _research_modules(repo):
     }
     if b"def private_research_pass(" in (repo/"trader/strategy.py").read_bytes():
         modules["trader/adapters/quotes.py"].add("committed_crypto_inputs")
+        if b"def volume_confirmations(" in (repo/"trader/adapters/quotes.py").read_bytes():
+            modules["trader/adapters/quotes.py"].add("volume_confirmations")
         modules["trader/desk/research.py"].add("committed_issuer_counts")
     yield "trader/desk/__init__.py", b"# Private paper analysis\n"
     for name, allowed in modules.items():
@@ -242,8 +244,13 @@ function research(b,c) {
        'Building history. '+count(test.sessions)+' comparison sessions.':
        'Waiting for complete time-stamped prices.')+'</p>';
     const rules=[["sma_10_30","Trend"],["momentum_20","Momentum"],["breakout_20_10","Breakout"]];
+    const extra=test.volume_shadow;
+    if(c==="USD" && extra?.status==="ready" &&
+        [extra.net_pct,extra.stress_pct,extra.drawdown_pct].every(Number.isFinite))
+      rules.push(["volume_shadow","Trend + volume"]);
+    else if(c==="USD") html+='<p class="note">Volume comparison awaiting complete evidence.</p>';
     return html+table(["Rule","Net","2× costs","Drawdown"],rules.map(([k,name])=>{
-      const a=test.rules[k];return [name,rate(a.net_pct),rate(a.stress_pct),rate(a.drawdown_pct)];
+      const a=k==="volume_shadow"?extra:test.rules[k];return [name,rate(a.net_pct),rate(a.stress_pct),rate(a.drawdown_pct)];
     }))+'<p class="note">'+count(test.sessions)+' simulated sessions · simplified costs. '+
        (test.insufficient_history?'Short sample. ':'')+'Research only. No automatic strategy changes.</p>';
   } catch {return absent}

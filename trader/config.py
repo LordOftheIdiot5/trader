@@ -8,6 +8,7 @@ a credential out of the YAML.
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,6 +46,28 @@ class Config:
 def _resolve(root: Path, value: str) -> Path:
     path = Path(value)
     return path if path.is_absolute() else root / path
+
+
+def private_snapshot(destination: Path) -> Path:
+    """Accept only the ignored snapshot below the application root."""
+    target = ROOT / "var" / "state.json"
+    if destination != target:
+        raise ValueError("Account snapshots require var/state.json")
+    for entry in (target.parent, target):
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            continue
+        # On Windows a junction can redirect writes without being a symlink.
+        if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or stat.S_ISLNK(info.st_mode)):
+            raise ValueError("Linked snapshot paths are forbidden")
+        if entry == target.parent:
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError("Expected a private snapshot directory")
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Expected a private regular snapshot file")
+    return target
 
 
 def load(path: Path | None = None) -> Config:
@@ -98,6 +121,8 @@ def load(path: Path | None = None) -> Config:
 
     paper = raw.get("paper") or {}
     paths_raw = raw.get("paths") or {}
+    if paths_raw.get("publish", "var/state.json") != "var/state.json":
+        raise ValueError("Only local var/state.json snapshots are supported")
 
     config = Config(
         mode=mode,
@@ -105,7 +130,7 @@ def load(path: Path | None = None) -> Config:
         paths=Paths(
             journal=_resolve(root, paths_raw.get("journal", "var/journal.jsonl")),
             halt=_resolve(root, paths_raw.get("halt", "var/HALT")),
-            publish=_resolve(root, paths_raw.get("publish", "site/data/state.json")),
+            publish=private_snapshot(root / "var/state.json"),
         ),
         symbols=symbols,
         paper_starting_cash=float(paper.get("starting_cash", 100_000)),

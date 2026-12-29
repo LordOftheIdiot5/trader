@@ -1,22 +1,10 @@
-"""The process that runs on the VPS.
-
-Builds the venues, runs whichever strategy was asked for, and publishes state
-for the dashboard. With --strategy none it is a heartbeat: it proves the engine
-is alive, the venues are reachable, and the dashboard has fresh data.
-
-    .venv/bin/python scripts/run.py --once                     # one tick
-    .venv/bin/python scripts/run.py --interval 300             # every 5 min
-    .venv/bin/python scripts/run.py --interval 300 --strategy crossover --push
-
---push commits the published state back to the repo so GitHub Pages serves it.
-Without it the state is written locally only.
-"""
+"""Legacy engine runner. Account snapshots stay in local var/state.json."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import subprocess
+import tempfile
 import sys
 import time
 from datetime import datetime, timezone
@@ -333,76 +321,30 @@ if __name__ == "__main__" and sys.argv[1:2] == ["paper-trial"]:
 from dotenv import load_dotenv
 
 from trader import config as config_module
-from trader import venues as venues_module
 from trader.engine import Engine, PaperRecoveryError
 from trader.journal import Journal
 from trader.risk import KillSwitch, OrderIntent, RiskGuard
 from trader.strategies.crossover import Crossover
-from trader.state import material_fingerprint
 from trader.benchmark import Benchmark
 from trader.tickets import EXECUTED, TicketBook
 from trader.strategy import Context, PriceHistory
 
 
-# Push at least this often even when nothing changed, so a stale dashboard
-# means "the engine is down" rather than "the market was quiet".
-HEARTBEAT_SECONDS = 3600
-
-_last = {"fingerprint": None, "pushed_at": 0.0}
-
-
 def publish(engine: Engine, destination: Path, push: bool) -> None:
-    snapshot = engine.snapshot()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
-
-    if not push:
-        return
-
-    fingerprint = material_fingerprint(snapshot)
-    stale = time.time() - _last["pushed_at"] > HEARTBEAT_SECONDS
-    if fingerprint == _last["fingerprint"] and not stale:
-        return
-
-    root = destination.parent.parent.parent
-    payload = json.dumps(snapshot, indent=2)
+    """Save locally. The legacy push argument has no effect."""
+    target = config_module.private_snapshot(destination)
+    payload = json.dumps(engine.snapshot(), indent=2, allow_nan=False)
+    target.parent.mkdir(mode=0o700, exist_ok=True)
+    config_module.private_snapshot(target)
+    output = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=target.parent, delete=False)
+    temporary = Path(output.name)
     try:
-        # Rebuild on top of origin every time, rather than committing and
-        # hoping the push lands. A commit whose push fails used to stay behind,
-        # so the next failure stacked another one and the branch diverged
-        # permanently - after which nothing published again until a human
-        # intervened. The state file is derived and regenerated every tick, so
-        # discarding local commits of it loses nothing at all.
-        subprocess.run(["git", "fetch", "--quiet", "origin", "main"],
-                       cwd=root, check=True, capture_output=True)
-        # --mixed, not --hard. A hard reset rewrites every file in the working
-        # tree, and the service runs under ProtectSystem=strict where only var,
-        # site/data and .git are writable - so it fails on the first read-only
-        # path and publishes nothing. --mixed moves HEAD and the index (both
-        # inside .git) and leaves the working tree alone, which is all we need:
-        # the only file we intend to commit is the one we are about to write.
-        subprocess.run(["git", "reset", "--quiet", "--mixed", "origin/main"],
-                       cwd=root, check=True, capture_output=True)
-
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(payload, encoding="utf-8")
-
-        subprocess.run(["git", "add", str(destination)], cwd=root, check=True,
-                       capture_output=True)
-        staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=root)
-        if staged.returncode != 0:
-            subprocess.run(
-                ["git", "commit", "-m", "Publish trader state"],
-                cwd=root, check=True, capture_output=True,
-            )
-            subprocess.run(["git", "push"], cwd=root, check=True, capture_output=True)
-        _last["fingerprint"] = fingerprint
-        _last["pushed_at"] = time.time()
-    except subprocess.CalledProcessError as error:
-        # A failed publish must never stop trading, and must never be silent.
-        # The fingerprint is deliberately not updated, so the next tick retries.
-        detail = (error.stderr or b"").decode(errors="replace").strip()
-        print(f"publish failed (continuing): {detail}", file=sys.stderr)
+        with output:
+            output.write(payload)
+        temporary.replace(config_module.private_snapshot(target))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def build_desk(config, journal):
@@ -503,7 +445,7 @@ def gate_through_tickets(book, journal, intents, prices, venue):
 def tick(engine: Engine, config, strategy, history, history_path, push: bool,
          book=None) -> None:
     if engine.guard.kill_switch.engaged:
-        # Still publish while halted: a dashboard that goes stale during a
+        # Still save while halted: a dashboard that goes stale during a
         # halt is exactly when you most want to see the reason.
         print(f"HALTED: {engine.guard.kill_switch.reason()}")
         publish(engine, config.paths.publish, push)
@@ -563,18 +505,19 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true", help="one tick, then exit")
     parser.add_argument("--interval", type=int, default=300, help="seconds between ticks")
-    parser.add_argument("--push", action="store_true", help="git push published state")
+    parser.add_argument("--push", action="store_true", help="deprecated, ignored. Snapshots stay local")
     parser.add_argument(
         "--strategy",
         default="none",
         choices=("none", "crossover", "desk"),
-        help="none (default) publishes state only; crossover is the worked "
+        help="none (default) saves local state only; crossover is the worked "
              "example; desk convenes the multi-agent desk (needs ANTHROPIC_API_KEY)",
     )
     args = parser.parse_args()
 
     load_dotenv()
     config = config_module.load()
+    from trader import venues as venues_module
     engine = Engine(
         venues=venues_module.build(config),
         guard=RiskGuard(config.limits, KillSwitch(config.paths.halt)),
@@ -603,7 +546,7 @@ def main() -> int:
         print(f"strategy: desk, model {config.desk.get('model', 'claude-opus-5')}, "
               f"at most {config.desk.get('max_runs_per_day', 24)} runs/day")
     else:
-        print("strategy: none - publishing state only")
+        print("strategy: none - saving local state only")
     history_path = config.paths.journal.parent / "history.json"
     history = PriceHistory.load(history_path)
     if len(history):
@@ -632,7 +575,7 @@ def main() -> int:
             return 1
         except Exception as error:
             # One bad tick must not take the process down; the next one may
-            # succeed, and a dead process publishes nothing at all.
+            # succeed, and a dead process saves nothing at all.
             print(f"tick failed: {error}", file=sys.stderr)
         time.sleep(args.interval)
 

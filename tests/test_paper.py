@@ -379,3 +379,143 @@ def test_runner_recovery_guard_precedes_first_tick():
     ticks = [call.lineno for call in ast.walk(main) if isinstance(call, ast.Call)
              and ast.unparse(call.func) == "tick"]
     assert ticks and min(ticks) > branch.lineno
+
+
+@pytest.fixture
+def legacy_snapshot(tmp_path, monkeypatch):
+    import subprocess
+    from scripts import run
+    from trader import config
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("snapshot code started a subprocess")
+
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    return run, config, tmp_path / "var" / "state.json"
+
+
+def test_public_marker_and_local_default():
+    from trader import config
+
+    public = config.ROOT / "site/data/state.json"
+    assert json.loads(public.read_text(encoding="utf-8")) == {}
+    assert config.load().paths.publish == config.ROOT / "var/state.json"
+
+
+@pytest.mark.parametrize("old", ["site/data/state.json", "/tmp/state.json",
+                                 "../state.json", "var/../site/state.json",
+                                 "var/other.json", "var/state.json:stream", None])
+def test_legacy_snapshot_rejects_unsafe_config(legacy_snapshot, tmp_path, old):
+    run, config, target = legacy_snapshot
+    settings = tmp_path / "config.yaml"
+    partial = {"symbols": {"test": ["TEST"]}, "risk": {"max_open_positions": 1}}
+    settings.write_text(json.dumps(partial), encoding="utf-8")
+    assert config.load(settings).paths.publish == target
+    partial["paths"] = {"publish": old}
+    settings.write_text(json.dumps(partial), encoding="utf-8")
+    with pytest.raises(ValueError):
+        config.load(settings)
+    with pytest.raises(ValueError):
+        run.publish(None, tmp_path / (old or "bad"), True)
+    assert not target.parent.exists()
+
+
+@pytest.mark.parametrize("push", [True, False])
+def test_legacy_snapshot_stays_private(legacy_snapshot, tmp_path, push):
+    from types import SimpleNamespace
+
+    run, _, target = legacy_snapshot
+    account = SimpleNamespace(snapshot=lambda: {"synthetic": 1})
+    run.publish(account, target, push)
+    run.publish(account, target, push)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"synthetic": 1}
+    assert list(target.parent.iterdir()) == [target]
+    assert not (tmp_path / "site").exists()
+
+
+def test_snapshot_rejects_linked_files(legacy_snapshot, tmp_path):
+    run, _, target = legacy_snapshot
+    target.parent.mkdir()
+    public = tmp_path / "public.json"
+    public.write_text("{}", encoding="utf-8")
+    target.hardlink_to(public)
+    with pytest.raises(ValueError):
+        run.publish(None, target, True)
+    assert public.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.parametrize("directory", [True, False])
+def test_snapshot_refuses_redirects(legacy_snapshot, tmp_path, directory, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    run, _, target = legacy_snapshot
+    target.parent.mkdir()
+    link = target.parent if directory else target
+    original = Path.lstat
+
+    def redirected(path):
+        if path == link:
+            return SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=0x400)
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", redirected)
+    with pytest.raises(ValueError):
+        run.publish(None, target, True)
+    assert not target.exists()
+
+
+def test_failed_snapshot_preserves_previous(legacy_snapshot, monkeypatch):
+    from types import SimpleNamespace
+
+    run, _, target = legacy_snapshot
+    target.parent.mkdir()
+    target.write_text("{}", encoding="utf-8")
+
+    def interrupt(*args):
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(Path, "replace", interrupt)
+    with pytest.raises(OSError, match="interrupted"):
+        run.publish(SimpleNamespace(snapshot=lambda: {"synthetic": 2}), target, True)
+    assert list(target.parent.iterdir()) == [target]
+    assert target.read_text(encoding="utf-8") == "{}"
+
+
+def test_push_cli_refuses_public_legacy_config_before_engine_start(
+        legacy_snapshot, monkeypatch, tmp_path):
+    import sys
+
+    run, _, _ = legacy_snapshot
+    monkeypatch.setattr(sys, "argv", ["run.py", "--once", "--push"])
+    monkeypatch.setattr(run, "load_dotenv", lambda: None)
+    settings = {"mode": "paper", "symbols": {"test": ["TEST"]},
+                "risk": {"max_open_positions": 1},
+                "paths": {"publish": "site/data/state.json"}}
+    (tmp_path / "config.yaml").write_text(json.dumps(settings), encoding="utf-8")
+    with pytest.raises(ValueError, match="var/state.json"):
+        run.main()
+    assert not (tmp_path / "site").exists()
+    assert not (tmp_path / "var").exists()
+
+
+@pytest.mark.parametrize("flags", [[], ["--push"]])
+def test_legacy_cli_uses_only_local_snapshot(legacy_snapshot, monkeypatch, tmp_path, flags):
+    from types import SimpleNamespace
+    import sys
+    import trader
+
+    run, _, target = legacy_snapshot
+    settings = Path(__file__).resolve().parents[1] / "config.yaml"
+    (tmp_path / "config.yaml").write_bytes(settings.read_bytes())
+    monkeypatch.setattr(sys, "argv", ["run.py", "--once", *flags])
+    monkeypatch.setattr(run, "load_dotenv", lambda: None)
+    monkeypatch.setattr(trader, "venues", SimpleNamespace(build=lambda cfg: {}), raising=False)
+    stop = SimpleNamespace(engaged=True, reason=lambda: "synthetic")
+    engine = SimpleNamespace(venues={}, guard=SimpleNamespace(kill_switch=stop),
+                             restore_paper=lambda: None, snapshot=lambda: {"synthetic": 1})
+    monkeypatch.setattr(run, "Engine", lambda **kwargs: engine)
+    assert run.main() == 0
+    assert json.loads(target.read_text(encoding="utf-8")) == {"synthetic": 1}
+    assert not (tmp_path / "site").exists()

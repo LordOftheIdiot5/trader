@@ -523,3 +523,112 @@ class TestSizingFitsUnderTheRiskCap:
         largest = (cfg.paper_starting_cash * MAX_FRACTION
                    * (1 + cfg.limits.slippage_bps / 10_000))
         assert largest <= cfg.limits.max_order_notional
+
+
+def _research_case():
+    import hashlib
+    import json
+
+    key = "ref:XOSL:EQNR"
+    rel = "news-store/2026-08.json"
+    at = "2026-08-25T11:00:00Z"
+    url = "https://example.org/disclosure"
+    uid = hashlib.sha256(json.dumps([key, url], separators=(",", ":")).encode()).hexdigest()[:32]
+    row = dict(ticker=key, identityTier="issuer_verified", type="disclosure", published=at, url=url)
+    directory = dict(generation=4, payloadHash="f"*64,
+                     companies=[dict(id=key, kind="listed", listingIds=[key])])
+    item = dict(id=uid, companyId=key, file=rel, row=0, kind="issuer_disclosure", published=at)
+    feed = dict(schema=1, generation=4, payloadHash="f"*64, eligible=1, truncated=False,
+                fromDate="2026-08-19", throughDate="2026-08-25", items=[item], inputs={})
+    trial = dict(mode="paper", decisionAt=NOW.isoformat(), signals={key: "buy"})
+    return trial, directory, feed, {"items": [row]}
+
+
+def _compare_case(case, seen="2026-08-25T11:30:00Z", corrupt=False, flags=None):
+    import hashlib
+    import json
+    from trader.strategy import compare_issuer_evidence
+
+    trial, directory, feed, doc = case
+    rel = "news-store/2026-08.json"
+    raw = json.dumps(doc).encode()
+    feed["inputs"][rel] = dict(status="available", sha256=hashlib.sha256(raw).hexdigest())
+    feed["inputs"][rel].update(flags or {})
+    return compare_issuer_evidence(trial, directory, feed, {rel: raw if not corrupt else raw+b" "}, seen)
+
+
+@pytest.mark.parametrize("flags", [{"private": True}, {"reviewRequired": True}, {"public": False},
+                                   {"review": "rejected"}, {"status": "unavailable"}])
+def test_issuer_research_blocks_flagged_source_metadata(flags):
+    assert _compare_case(_research_case(), flags=flags)["comparison"][0]["events"] == 0
+
+
+def test_issuer_research_is_offline_and_keeps_control_untouched():
+    case = _research_case()
+    result = _compare_case(case)
+    row, = result["comparison"]
+    assert row["priceOnly"] == "buy" and row["research"] == "include"
+    assert row["events"] == 1 and result["mode"] == "research_only"
+    assert case[0]["signals"] == {"ref:XOSL:EQNR": "buy"}
+    assert "url" not in str(result)
+    case[0]["mode"] = "live"
+    with pytest.raises(ValueError):
+        _compare_case(case)
+
+
+@pytest.mark.parametrize("change", [
+    {"identityTier": "review_candidate"}, {"reviewRequired": True}, {"review": "rejected"},
+    {"public": False}, {"visibility": "private"}, {"type": "article"}, {"duplicate": True},
+    {"routine": True}, {"ticker": "EQNR"}, {"url": "https://example.org/other"},
+    {"published": "2026-08-25T12:00:01Z"}, {"reviewed": False}, {"reviewState": "pending"},
+])
+def test_issuer_research_refuses_ambiguous_evidence(change):
+    case = _research_case()
+    case[3]["items"][0].update(change)
+    assert _compare_case(case)["comparison"][0]["research"] == "insufficient_evidence"
+
+
+@pytest.mark.parametrize("seen", [None, "2026-08-25", "2026-08-25T12:00:01Z",
+                                  "2026-08-25T10:00:00Z", "2026-08-25T11:48:00"])
+def test_issuer_research_no_backdating(seen):
+    assert _compare_case(_research_case(), seen)["comparison"][0]["events"] == 0
+
+
+@pytest.mark.parametrize("fault", ["other_class", "wrong_issuer", "ambiguous", "revised",
+                                   "source", "feed", "duplicate", "mention", "digest", "late", "stale"])
+def test_issuer_research_rejects_inconsistent_snapshot(fault):
+    case = _research_case()
+    trial, directory, feed, doc = case
+    item = feed["items"][0]
+    if fault == "other_class":
+        directory["companies"][0]["listingIds"].append("ref:XOSL:OTHER")
+        doc["items"][0]["ticker"] = "ref:XOSL:OTHER"
+    elif fault == "wrong_issuer":
+        item["companyId"] = "other"
+    elif fault == "ambiguous":
+        directory["companies"] *= 2
+    elif fault == "revised":
+        directory["generation"] += 1
+    elif fault == "source":
+        doc["private"] = True
+    elif fault == "feed":
+        feed["reviewOnly"] = True
+    elif fault == "duplicate":
+        feed["items"] *= 2
+        feed["eligible"] = 2
+    elif fault == "mention":
+        item["kind"] = "named_mention"
+    elif fault == "late":
+        item["published"] = doc["items"][0]["published"] = "2026-08-25T11:45:00Z"
+    elif fault == "stale":
+        item["published"] = doc["items"][0]["published"] = "2026-08-18T11:45:00Z"
+    assert _compare_case(case, corrupt=fault == "digest")["comparison"][0]["events"] == 0
+
+
+def test_issuer_research_missing_never_suppresses_exits_or_invents_returns():
+    case = _research_case()
+    case[0]["signals"] = {"ref:XOSL:DNB": "buy", "ref:XOSL:EQNR": "sell", "ref:XOSL:TEL": "hold"}
+    rows = _compare_case(case, None)["comparison"]
+    assert [row["research"] for row in rows] == ["insufficient_evidence", "keep_exit", "hold"]
+    case[0]["signals"] = {}
+    assert not _compare_case(case)["comparison"]

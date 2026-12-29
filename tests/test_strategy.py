@@ -1121,3 +1121,64 @@ def test_intraday_bounded_history_and_totals():
     assert all(len(x) <= 30 for x in state["books"]["15"]["history"].values())
     active = state["report"]["books"][0]
     assert len(active["outcomes"]) == 20 and active["total_fills"] > 20
+
+
+def _csv_batch():
+    from trader.strategies.crossover import _digest, _OSLO
+    _, args = _official_inputs(18)
+    start = date(2026, 11, 13)
+    prefix = [str(start + timedelta(days=i)) for i in range(18) if (start+timedelta(days=i)).weekday()<5]
+    args["calendar"].update(id="fixture-reviewed-extended", **{"from":str(start)}, sessions=prefix+_SESSIONS)
+    args["grant"].update(validFrom=str(start), calendarSha256=_digest(args["calendar"]))
+    listings = [dict(listingId=k, isin=v, mic="XOSL", currency="NOK", retrievedAt="2026-12-29T06:15:00Z",
+                     sourceUrl=f"https://live.euronext.com/en/ajax/AwlHistoricalPrice/getFullDownloadAjax/{v}-XOSL?format=csv&decimal_separator=.&date_form=d/m/Y&op=&adjusted=&base100=&startDate=2026-11-13&endDate=2026-12-28",
+                     observations=[dict(date=d, close=100+i) for i,d in enumerate(prefix+_SESSIONS[:18])])
+                for k,v in _OSLO.items()]
+    return dict(schemaVersion=1, basis="official_close", source="Euronext", listings=listings), args
+
+
+def test_oslo_csv_warmup_only():
+    from trader.strategies.crossover import validate_oslo_history
+    doc, args = _csv_batch()
+    raw = json.dumps(doc)
+    args["receipt_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
+    result = validate_oslo_history(raw, **args)
+    assert set(result) == {"status","basis","expected","consecutive","warmup","availableAt","receiptSha256"}
+    assert result["availableAt"] == "2026-12-29T06:15:00+00:00"
+    assert result["receiptSha256"] == args["receipt_sha256"]
+    assert result["expected"]=="2026-12-28" and result["warmup"][0][0]=="2026-11-13"
+    assert len(result["warmup"])==30 and all(len(row)==5 for _,row in result["warmup"])
+    with pytest.raises(ValueError):
+        validate_oslo_history(raw.replace('"close": 100', '"close": 101'), **args)
+    args["grant"]=None
+    assert validate_oslo_history(raw, **args)=={"status":"rights_required"}
+
+
+@pytest.mark.parametrize("issue", ["gap","dup","issuer","currency","mic","basis","time","future","url",
+                                   "calendar","grant","price","trade","keys","duplicate_day","holiday"])
+def test_oslo_batch_guard(issue):
+    from trader.strategies.crossover import validate_oslo_history, _digest
+    doc, args = _csv_batch()
+    item = doc["listings"][0]
+    obs = item["observations"]
+    if issue=="gap": obs.pop(5)
+    if issue=="dup": doc["listings"][1] = item
+    if issue=="issuer": item["isin"] = doc["listings"][1]["isin"]
+    if issue=="currency": item["currency"]="USD"
+    if issue=="mic": item["mic"]="MERK"
+    if issue=="basis": doc["basis"]="last_trade"
+    if issue=="time": item["retrievedAt"]="2026-12-28T15:59:59Z"
+    if issue=="future": item["retrievedAt"]="2026-12-29T07:00:01Z"
+    if issue=="url": item["sourceUrl"]+="&adjusted=1"
+    if issue=="calendar":
+        args["calendar"]["sessions"].pop(1)
+        args["grant"]["calendarSha256"]=_digest(args["calendar"])
+    if issue=="grant": args["grant"]["validFrom"]="2026-11-16"
+    if issue=="price": obs[1]["close"]=True
+    if issue=="trade": obs[0]["lastTradePrice"]=1
+    if issue=="duplicate_day": obs[1]=obs[0]
+    if issue=="holiday": obs[-1]["date"]="2026-12-25"
+    raw=json.dumps(doc)
+    if issue=="keys": raw=raw.replace('"close": 100','"close": 99, "close": 100')
+    with pytest.raises(ValueError, match="Ineligible Oslo close history"):
+        validate_oslo_history(raw, receipt_sha256=hashlib.sha256(raw.encode()).hexdigest(), **args)

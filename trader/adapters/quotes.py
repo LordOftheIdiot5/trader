@@ -288,3 +288,66 @@ def volume_confirmations(ledger, rows, as_of):
                                      else relative >= 1 and turnover > 0)
         result[str(observed.date() - timedelta(days=1))] = flags
     return result
+
+
+def alchemy_paper_quotes(raw, *, source, received_at, now, decision_at, previous):
+    """Validate one private Alchemy by-symbol response. No network or account access.
+
+    The trusted caller stamps the transport and UTC receipt outside the payload,
+    and supplies the persisted latest observation watermark per symbol (empty
+    only on first use). Advance those watermarks atomically with paper state.
+    This is an indicative USD mark, never an executable exchange quote.
+    """
+    import re
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+
+    def check(ok):
+        if not ok:
+            raise ValueError("Ineligible paper quote batch")
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            check(key not in result)
+            result[key] = value
+        return result
+
+    def utc(value):
+        check(isinstance(value, str) and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)", value))
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    check(source == "alchemy" and isinstance(raw, str) and 0 < len(raw) <= 32768)
+    check(all(isinstance(t, datetime) and t.tzinfo == timezone.utc
+              for t in (received_at, now, decision_at)))
+    check(decision_at < received_at <= now)
+    try:
+        doc = json.loads(raw, object_pairs_hook=unique)
+    except (RecursionError, ValueError):
+        raise ValueError("Malformed paper quote batch") from None
+    assets = ("BTC", "ETH", "SOL", "XRP")
+    check(isinstance(previous, dict) and (not previous or
+          set(previous) == {a + "/USD" for a in assets}))
+    check(isinstance(doc, dict) and set(doc) == {"data"} and
+          isinstance(doc["data"], list) and len(doc["data"]) == len(assets))
+    result = {}
+    for item in doc["data"]:
+        check(isinstance(item, dict) and set(item) <= {"symbol", "prices", "error"}
+              and item.get("error") is None and item.get("symbol") in assets)
+        symbol = item["symbol"] + "/USD"
+        prices = item.get("prices")
+        check(symbol not in result and isinstance(prices, list) and len(prices) == 1)
+        row = prices[0]
+        check(isinstance(row, dict) and set(row) == {"currency", "value", "lastUpdatedAt"}
+              and row["currency"] == "USD")
+        price = row["value"]
+        check(isinstance(price, str) and re.fullmatch(
+            r"(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,18})?", price) and Decimal(price) > 0)
+        observed = utc(row["lastUpdatedAt"])
+        check(decision_at < observed <= received_at and now - observed <= timedelta(seconds=120))
+        if previous:
+            check(utc(previous[symbol]) < observed)
+        result[symbol] = dict(symbol=symbol, price=price, source=source,
+                              observed_at=observed.isoformat(), received_at=received_at.isoformat())
+    return tuple(result[a + "/USD"] for a in assets)

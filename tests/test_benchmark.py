@@ -1250,6 +1250,59 @@ for(const label of ["+0.112 pp","-0.072 pp","Session history","18 more eligible 
 for(const label of ["Daily · Tracking","Hourly · Not connected","15 min · Not connected",
   "2026-12-29 10:00:00 UTC","Signal · 2026-12-28","2026-12-29 daily close","2026-12-30 00:00 UTC"])
   assert.ok(html.includes(label),label);
+const now=Date.now();
+const stamp=seconds=>new Date(now-seconds*1000).toISOString().replace("Z","000+00:00");
+const cols=v=>Object.fromEntries(["BTC","ETH","SOL","XRP"].map(s=>[s+"/USD",v]));
+const quarter={interval_minutes:15,rule:"sma_10_30",cash:98000,equity:100013.25,
+ holdings:{"ETH/USD":0.5},readiness:cols(30),pending:[],outcomes:[],
+ halted:false,reason:null,total_fills:1,total_fees:2,total_slippage:2};
+const ticket={id:"sma_10_30:ETH/USD:2026-01-01T00:00:00+00:00",symbol:"ETH/USD",side:"buy",
+ quantity:0.5,decision_at:stamp(450),expires_at:stamp(150)};
+quarter.outcomes.push({...ticket,status:"filled",observed_at:stamp(412),resolved_at:stamp(401),
+ price:4000,fee:2,slippage:2});
+quarter.pending.push({...ticket,id:"sma_10_30:BTC/USD:2026-01-01T00:00:00+00:00",symbol:"BTC/USD",
+ decision_at:stamp(20),expires_at:stamp(-280)});
+const hourly={...quarter,interval_minutes:60,rule:"momentum_20",cash:100000,equity:100000,
+ holdings:{},readiness:cols(12),pending:[],outcomes:[],total_fills:0,total_fees:0,total_slippage:0};
+const payload={version:1,mode:"paper",currency:"USD",observed:cols(stamp(50)),as_of:stamp(15),books:[quarter,hourly]};
+let fastReads=0;
+const service={async fetch(url,opt){
+  fastReads++;
+  assert.equal(url,"https://intraday.internal/report");
+  assert.equal(opt.method,"GET");assert.equal(opt.redirect,"error");
+  return Response.json(payload);
+}};
+const fastEnv={...env,INTRADAY:service};
+assert.equal((await request({},fastEnv)).status,403);
+assert.equal((await request(ctx,fastEnv,host+"report")).status,404);
+assert.equal(fastReads,0);
+const pageFor=async(projection)=> (await request(ctx,{...env,
+  INTRADAY:{fetch:async()=>Response.json(projection)}})).text();
+const both=await (await request(ctx,fastEnv)).text();
+for(const key of ["Hourly · Building history","15 min · Tracking","100,013.25","Filled at $4,000.00",
+ "12 / 21","Orders expire after five minutes","Buy SOL","12 / 30"])assert.ok(both.includes(key),key);
+assert.equal(fastReads,1);
+assert.ok(!both.includes("Not connected")&&!both.includes(ticket.id));
+const solo=await (await request(ctx,{...fastEnv,REPORT:null})).text();
+assert.ok(solo.includes("100,013.25")&&solo.includes("Report unavailable")&&!solo.includes("Buy SOL"));
+for(const change of [
+ p=>p.as_of=stamp(-60), p=>p.observed["ETH/USD"]=stamp(150),p=>p.observed["BTC/USD"]=stamp(10),
+ p=>p.books[1].rule="sma_10_30",p=>p.mode="live",p=>p.books.pop(),p=>p.books[1].readiness["BTC/USD"]=31,
+ p=>p.books[0].holdings["<script>"]=1,p=>p.books[0].cash=-1,p=>p.books[0].total_fills=0,
+ p=>p.books[0].outcomes[0].observed_at=stamp(460),p=>p.books[0].pending[0].expires_at=stamp(16),
+ p=>p.books[0].reason="<script>",p=>p.books[0].halted=true,p=>p.debug="private-token",
+ p=>{p.as_of=stamp(310);p.observed=cols(stamp(320))}
+]){
+  const bad=structuredClone(payload);change(bad);
+  const broken=await pageFor(bad);
+  assert.ok(!broken.includes("100,013.25")&&!broken.includes("<script>")&&!broken.includes("private-token"));
+  assert.ok(broken.includes("Buy SOL")&&broken.includes("12 / 30"));
+}
+const stopped=structuredClone(payload);
+Object.assign(stopped.books[0],{halted:true,pending:[],reason:"Daily loss limit"});
+assert.ok((await pageFor(stopped)).includes("Daily loss limit. Orders stopped"));
+const late=await (await request(ctx,{...env,INTRADAY:{fetch:()=>new Promise(()=>{})}})).text();
+assert.ok(late.includes("Report unavailable")&&late.includes("Buy SOL"));
 data.crypto={...row,status:"halted",pending:[],signals:[]};
 assert.ok((await (await request(ctx)).text()).includes("Risk stop engaged"));
 data.crypto={...row,pending:[],riskRejected:["ETH/USD"]};

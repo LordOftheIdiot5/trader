@@ -296,6 +296,10 @@ def test_static_paper_preview_keeps_runner_separate():
     page = (Path(__file__).resolve().parents[1] / "site" / "index.html").read_text(encoding="utf-8")
     assert "Runner status unknown" in page and "Synthetic simulation" in page
     assert "connect-src 'none'" in page and "form-action 'none'" in page
+    # Only an explicit owner navigation may leave the offline lab.
+    owner = '<a class="owner-link" href="https://paper.nordl.dev/" rel="noreferrer">'
+    assert page.count(owner) == 1
+    page = page.replace(owner, "")
     for forbidden in ("state.json", "fetch(", "XMLHttpRequest", "WebSocket", "sendBeacon",
                       "EventSource", "<form", "https://", "halt_reason", "venues", "order_id"):
         assert forbidden not in page
@@ -749,3 +753,102 @@ def test_cloud_loss_stop_is_saved_with_the_receipt(cloud_trial):
                 _cloud(trial, n)
             return
     pytest.fail("Realized paper loss did not stop the trial")
+
+
+def test_dashboard_build_isolated(tmp_path, monkeypatch):
+    from scripts import run
+    from pathlib import Path
+    import shutil
+    root = tmp_path / "repo"
+    repo = Path(run.__file__).resolve().parents[1]
+    for name in (*run._PAPER_MODULES, "trader/state.py"):
+        (root/name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo/name, root/name)
+    monkeypatch.setattr(run, "__file__", str(root/"scripts"/"run.py"))
+    state = root/"trader/state.py"
+    projection = state.read_bytes()
+    state.write_text("# async def owner_report(env, now): pass")
+    out = tmp_path/"outside"
+    with pytest.raises(SystemExit):
+        run.owner_workers([str(out)])
+    assert not out.exists()
+    state.write_text("async def owner_report(other): pass")
+    with pytest.raises(SystemExit):
+        run.owner_workers([str(out)])
+    assert not out.exists()
+    state.write_bytes(projection if b"async def owner_report(" in projection else
+                      b"async def owner_report(env,now): return {}")
+    with pytest.raises(SystemExit):
+        run.owner_workers([str(root/"site")])
+    assert run.owner_workers([str(out)]) == 0
+    with pytest.raises(FileExistsError):
+        run.owner_workers([str(out)])
+    assert list((out/"owner").iterdir()) == [out/"owner/worker.mjs"]
+    front = (out/"owner/worker.mjs").read_text("utf-8")
+    assert not any(k in front for k in ("STOCK_DB", "TRIAL_DB", "owner_report", "XOSL_PAPER_ARCHIVE"))
+    back = (out/"internal/worker.py").read_text("utf-8")
+    assert "owner_report" in back and "scheduled" not in back
+    assert not any((out/"internal").rglob("*.json"))
+    assert not (out/"internal/trader/adapters/alpaca.py").exists()
+    assert "https://paper.nordl.dev/" in (repo/"site/index.html").read_text("utf-8")
+
+
+def test_owner_access_and_views(tmp_path):
+    import subprocess
+    from scripts import run
+    worker = tmp_path / "owner.mjs"
+    worker.write_bytes(run._owner_source().encode())
+    check = tmp_path / "check.mjs"
+    check.write_text(r"""
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import worker from './owner.mjs';
+const host = "https://paper.nordl.dev/";
+const email = "trial@example.invalid";
+const ctx = {access:{aud:"owner",getIdentity:async()=>({email})}};
+const row = {status:"active",currency:"USD",start:100000,equity:100128,cash:98000,
+  session:"2026-12-28",observedAt:"2026-12-29T10:00:00Z",fees:2,costs:4,
+  drawdownPct:0,sessions:2,pending:[{side:"buy",symbol:"SOL/USD",day:"2026-12-28",quantity:3}],
+  signals:[{symbol:"BTC/USD",action:"hold"}], holdings:[{symbol:"BTC/USD",quantity:0.05}],
+  fills:[{side:"buy",symbol:"BTC/USD",quantity:0.05,day:"2026-12-28",fee:2}],
+  history:[{day:"2026-12-27",equity:100000,basket:null,smallBasket:null},
+           {day:"2026-12-28",equity:100128,basket:100200,smallBasket:100016}]};
+let data={crypto:row,stocks:{status:"warming",currency:"NOK",session:"2026-12-28",
+  observedAt:row.observedAt,readiness:["EQNR","DNB","MOWI","TEL","ORK"].map(symbol=>({symbol,sessions:12}))}};
+let reads=0;
+const env={OWNER_AUD:'owner',OWNER_EMAIL:email,REPORT:{async fetch(url,opt){
+  assert.equal(url,"https://report.internal/books"); assert.deepEqual(opt,{redirect:'error'});
+  reads++;return Response.json(data);
+}}};
+async function request(context,bindings=env,url=host,method="GET"){
+  const response=await worker.fetch(new Request(url,{method}),bindings,context);
+  assert.match(response.headers.get('cache-control'),/no-store/);
+  assert.equal(response.headers.get("x-frame-options"),"DENY");
+  return response;
+}
+for(const bad of [{},{access:{...ctx.access,aud:'other'}},
+  {access:{...ctx.access,getIdentity:async()=>({email:"other@example.invalid"})}},
+  {access:{aud:"owner",getIdentity(){throw Error("details")}}}])
+  assert.equal((await request(bad)).status,403);
+for (const key of ["OWNER_EMAIL","OWNER_AUD"])
+  assert.equal((await request(ctx,{...env,[key]:undefined})).status,403);
+assert.equal((await request(ctx,env,host+'data')).status,404);
+assert.equal((await request(ctx,env,host,'POST')).status,404);
+assert.equal(reads,0);
+const response=await request(ctx), html=await response.text();
+assert.equal(response.status,200);
+assert.equal(reads,1);
+const digest=createHash('sha256').update(html.match(/<style>([\s\S]*?)<\/style>/)[1]).digest('base64');
+assert.ok(response.headers.get("content-security-policy").includes("sha256-"+digest));
+for(const key of ["Buy SOL","Buy BTC","12 / 30","100,128.00","+0.128%","<svg","<circle","Full basket"])
+  assert.ok(html.includes(key),key);
+assert.ok(!html.includes(email) && !html.includes("<script"));
+data.crypto.fills[0].symbol="<b>secret</b>";
+const failed=await (await request(ctx)).text();
+assert.ok(failed.includes("failed verification") && !failed.includes("secret") && failed.includes("12 / 30"));
+data={crypto:{status:"stale",currency:"USD"},stocks:{status:"inactive",currency:"NOK"}};
+const empty=await (await request(ctx)).text();
+assert.ok(empty.includes("Data overdue") && empty.includes("Awaiting activation") && !empty.includes("0.000%"));
+assert.equal((await request(ctx,{...env,REPORT:null})).status,503);
+""",encoding="utf-8")
+    subprocess.run(["node", str(check)], check=True, timeout=20)

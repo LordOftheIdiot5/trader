@@ -125,3 +125,6 @@ footer { padding:1.7rem 0 2rem; flex-wrap:wrap }
   .books { grid-template-columns:minmax(0,1fr) }
   #trials .tag { font-size:.69rem; letter-spacing:.05em }
 }
+
+.owner-link { display:inline-block; margin-top:.9rem; padding:.8rem 1rem; color:var(--mint); background:var(--tint); border-radius:8px }
+.owner-link:hover { text-decoration:underline }

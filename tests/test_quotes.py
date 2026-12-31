@@ -423,7 +423,7 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
         if isinstance(kind, tuple):
             code, payload = kind
             async def mock_text():
-                return json.dumps(payload)
+                return payload if isinstance(payload, str) else json.dumps(payload)
             return SimpleNamespace(status=code, redirected=False, text=mock_text)
         async def body():
             if kind == "timeout":
@@ -498,15 +498,52 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
         assert status_code == "recorded"
         assert [b["interval_minutes"] for b in event["books"]] == [15, 60]
         assert "prices" not in event and "data" not in event
+    # Each refusal consumes exactly one minute, records no response or
+    # asset identifiers and preserves all portfolio and quote watermarks.
+    prior = saved()
+    replayed = _paper_batch()
+    for item in replayed:
+        item["prices"][0]["lastUpdatedAt"] = t.isoformat()
+    replayed[-1]["prices"][0]["lastUpdatedAt"] = prior["observed"]["ETH/USD"]
+    future = _paper_batch()
+    for item in future:
+        item["prices"][0]["lastUpdatedAt"] = (t + timedelta(days=1)).isoformat()
+    failures = [
+        ((200, {"data": replayed}), "marks-nonadvancing"),
+        ((200, {"data": future}), "marks-future"),
+        ((200, {"data": ["sensitive detail"]}), "invalid-marks"),
+        ((200, "x" * 32769), "invalid-response"),
+        ((503, {"status": "ineligible"}), "feed-age"),
+        ((503, {"status": "unavailable"}), "feed-unavailable"),
+        ((503, {"status": "not-configured"}), "not-configured"),
+        ((503, {"status": "sensitive detail"}), "service-http"),
+        ((503, {"status": "ineligible", "detail": "secret"}), "service-http"),
+        ((503, '{"status":"secret","status":"ineligible"}'), "service-http"),
+        ((503, '{"status":"unavailable"}' + " " * 256), "service-http"),
+        ((503, "not json"), "service-http"),
+        ((503, [["status", "unavailable"]]), "service-http"),
+        ((500, {"status": "ineligible"}), "service-http"),
+    ]
+    for kind, expected in failures:
+        before = len(calls)
+        assert run() == "unavailable" and run() == "idle"
+        assert len(calls) == before + 1 and status() == expected
+        assert journal()[-1] == (int(t.timestamp() // 60), expected, {"started": t.isoformat()})
+        assert saved() == prior
+        t += timedelta(minutes=1)
+    kind = "paper"
+    assert run() == "recorded" and run() == "idle" and saved() != prior
+    assert journal()[-1][1] == "recorded"
+    t += timedelta(minutes=1)
     prior = saved()
     for fault in ("interrupt", "ack"):
         with pytest.raises(RuntimeError):
             run()
         assert run() == "idle"
         if fault == "interrupt":
-            assert saved() == prior and len(journal()) == 3
+            assert saved() == prior and len(journal()) == 4 + len(failures)
         else:
-            assert saved() != prior and len(journal()) == 4
+            assert saved() != prior and len(journal()) == 5 + len(failures)
             assert journal()[-1][0] == journal()[-2][0] + 2
             assert journal()[-1][2]["as_of"] == saved()["report"]["as_of"]
         t += timedelta(minutes=1)
@@ -516,9 +553,9 @@ def test_private_minute_worker_durable_and_budgeted(tmp_path):
         assert run() == ("blocked" if kind=="limit" else "unavailable")
         assert saved() == prior
         t += timedelta(minutes=1)
-    assert run() == "idle" and len(calls)==8
-    assert [s for _, s, _ in journal()[4:]] == ["ineligible-marks", "timeout", "blocked"]
-    assert all(set(r) == {"started"} for _, _, r in journal()[4:])
+    assert run() == "idle" and len(calls) == 9 + len(failures)
+    assert [s for _, s, _ in journal()[-3:]] == ["marks-stale", "timeout", "blocked"]
+    assert all(set(r) == {"started"} for _, _, r in journal()[-3:])
     assert status()=="blocked" and saved()==prior
     dest = tmp_path/"private"
     assert intraday_worker([str(dest)]) == 0

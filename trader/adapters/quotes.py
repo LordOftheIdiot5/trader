@@ -298,7 +298,7 @@ def alchemy_paper_quotes(raw, *, source, received_at, now, decision_at, previous
                           decision_at=decision_at, previous=previous)
 
 
-def _alchemy_marks(raw, *, source, received_at, now, decision_at, previous):
+def _alchemy_marks(raw, *, source, received_at, now, decision_at, previous, on_rejection=None):
     """Validate one private Alchemy by-symbol response. No network or account access.
 
     The trusted caller stamps the transport and UTC receipt outside the payload,
@@ -310,8 +310,10 @@ def _alchemy_marks(raw, *, source, received_at, now, decision_at, previous):
     from datetime import datetime, timedelta, timezone
     from decimal import Decimal
 
-    def check(ok):
+    def check(ok, reason="invalid-marks"):
         if not ok:
+            if on_rejection is not None:
+                on_rejection(reason)
             raise ValueError("Ineligible paper quote batch")
 
     def unique(pairs):
@@ -355,9 +357,11 @@ def _alchemy_marks(raw, *, source, received_at, now, decision_at, previous):
         check(isinstance(price, str) and re.fullmatch(
             r"(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,18})?", price) and Decimal(price) > 0)
         observed = utc(row["lastUpdatedAt"])
-        check((decision_at is None or decision_at < observed) and observed <= received_at and now - observed <= timedelta(seconds=120))
+        check(decision_at is None or decision_at < observed)
+        check(observed <= received_at, "marks-future")
+        check(now - observed <= timedelta(seconds=120), "marks-stale")
         if previous:
-            check(utc(previous[symbol]) < observed)
+            check(utc(previous[symbol]) < observed, "marks-nonadvancing")
         result[symbol] = dict(symbol=symbol, price=price, source=source,
                               observed_at=observed.isoformat(), received_at=received_at.isoformat())
     return tuple(result[a + "/USD"] for a in assets)
@@ -417,6 +421,22 @@ async def intraday_tick(env, clock):
             return "redirect", None
         if response.status == 200:
             return None, await response.text()
+        if mode == "paper" and response.status == 503:
+            # PaperPriceFeed deliberately groups stale and future marks.
+            # Only its fixed one-key envelopes can refine a generic refusal.
+            # Retain key pairs so duplicate keys cannot become a valid code.
+            try:
+                raw = await response.text()
+                if isinstance(raw, str) and len(raw) <= 256 and raw.isascii():
+                    failure = json.loads(raw, object_pairs_hook=list)
+                    for code, reason in (("ineligible", "feed-age"),
+                                         ("unavailable", "feed-unavailable"),
+                                         ("not-configured", "not-configured")):
+                        if failure == [("status", code)]:
+                            return reason, None
+            except ValueError:
+                pass
+            return "service-http", None
         if mode == "check" and response.status == 503:
             # Only fixed private codes can reach D1. Never copy error text,
             # provider payloads or unknown status strings into the ledger.
@@ -467,10 +487,19 @@ async def intraday_tick(env, clock):
             diagnostics = json.dumps(samples[-3:], allow_nan=False)
             status = "checked"
         else:
-            stage = "ineligible-marks"
+            # Keep failures local to the same validation pass. Never use
+            # exception strings, clock values or instrument data as statuses.
+            stage = "invalid-marks"
+
+            def mark_rejection(reason):
+                nonlocal stage
+                if reason in ("marks-stale", "marks-future", "marks-nonadvancing"):
+                    stage = reason
+
             rows = _alchemy_marks(raw, source="alchemy", now=received,
-                                        decision_at=None,
-                                        received_at=received, previous=state["observed"] if state else {})
+                                  decision_at=None, received_at=received,
+                                  previous=state["observed"] if state else {},
+                                  on_rejection=mark_rejection)
             # The engine additionally checks each individual order's decision
             # against its own mark, even inside a complete four-asset batch.
             stage = "paper-state"
